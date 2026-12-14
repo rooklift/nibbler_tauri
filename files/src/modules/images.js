@@ -10,7 +10,8 @@ nibbler_define("images", function(require, module, exports) {		// Tauri: see tau
 // does all of its work at once, before returning.
 //
 // The rule that keeps the rest of Nibbler safe is that once startup() has been called, there is always
-// a complete set of sprites: a new set only replaces the old one when every sprite of it exists.
+// a complete set of sprites: a new set only replaces the old one when every sprite of it exists, and
+// (for a custom set) has actually loaded.
 
 const fs = require("fs");
 const path = require("path");
@@ -37,8 +38,9 @@ function piece_basename(c) {			// e.g. "K" for white king, "_K" for black king
 
 let sprites = {
 
-	loads: 0,
-	load_id: 0,
+	loads: 0,							// How many of the sprites currently in use have finished loading.
+	load_id: 0,							// Identifies the most recent call of load_from()
+	installed_id: 0,					// Likewise the call whose sprites are currently in use.
 	busy: false,						// True while startup() is still deciding which set to use.
 	current_board_url: null,
 	release_delay: 10000,
@@ -120,20 +122,33 @@ let sprites = {
 			return false;
 		}).then((replaced) => {
 			sprites.busy = false;
-			return replaced;
+			return replaced === true;
 		});
 	},
 
-	// The promise returned resolves once the sprites have been replaced - which is not the same as their
-	// images having finished loading; for that, see fully_loaded() - with true, or with false if some
-	// later call overtook this one, in which case this one did nothing.
+	// Returns a promise of:
+	//
+	//		true		The sprites have been replaced.
+	//		false		Some image in the folder couldn't be read, or wasn't an image. Nothing has changed.
+	//		null		Some later call overtook this one. Nothing has changed (on this call's account).
+	//
+	// For the built-in folder the replacement is done before this returns, and the images then load in
+	// their own time: see fully_loaded(). For any other folder, we wait until we have all 12 images, loaded
+	// and usable, before replacing anything - a custom set with a bad file in it must not leave us with
+	// only 11 pieces, forever waiting for the 12th.
 
 	load_from: async function(directory) {
 
 		let new_sprites = Object.create(null);
 		let load_id = ++sprites.load_id;
-		let loaded = 0;						// Some images may well finish loading before we've made the others.
-		let installed = false;
+		let loaded = 0;
+		let outcomes = [];					// Promises of true / false - whether each image loaded.
+
+		let abandon = () => {
+			for (let img of Object.values(new_sprites)) {
+				sprites.release_url(img.src);
+			}
+		};
 
 		for (let c of "KkQqRrBbNnPp") {
 
@@ -149,28 +164,49 @@ let sprites = {
 				}
 				if (sprites.load_id !== load_id) {			// Some other call to load_from() has happened meanwhile.
 					sprites.release_url(src);
-					for (let img of Object.values(new_sprites)) {
-						sprites.release_url(img.src);
-					}
+					abandon();
+					return null;
+				}
+				if (!src) {
+					console.log(`Failed to read image ${base}.svg or ${base}.png`);
+					abandon();
 					return false;
 				}
 			}
 
 			let img = new Image();
-			img.addEventListener("load", () => {
-				loaded++;
-				if (installed && sprites.load_id === load_id) {
-					sprites.loads = loaded;
-				}
-			}, {once: true});
-			img.addEventListener("error", () => {console.log(`Failed to load image ${base}.svg or ${base}.png`);}, {once: true});
-			if (src) {
-				img.src = src;
-			} else {
-				console.log(`Failed to load image ${base}.svg or ${base}.png`);
-			}
+
+			outcomes.push(new Promise((resolve) => {
+				img.addEventListener("load", () => {
+					loaded++;
+					if (sprites.installed_id === load_id) {
+						sprites.loads = loaded;
+					}
+					resolve(true);
+				}, {once: true});
+				img.addEventListener("error", () => {
+					console.log(`Failed to load image ${base}.svg or ${base}.png`);
+					resolve(false);
+				}, {once: true});
+			}));
+
+			img.src = src;
 			img.string_for_bg_style = `url("${img.src}")`;
 			new_sprites[c] = img;
+		}
+
+		if (directory !== builtin_directory) {
+
+			let all_loaded = (await Promise.all(outcomes)).every(ok => ok);
+
+			if (sprites.load_id !== load_id) {
+				abandon();
+				return null;
+			}
+			if (!all_loaded) {
+				abandon();
+				return false;
+			}
 		}
 
 		// Only now replace the old sprites, so the drawing code always has a full set...
@@ -183,7 +219,7 @@ let sprites = {
 		}
 
 		sprites.loads = loaded;
-		installed = true;
+		sprites.installed_id = load_id;
 
 		return true;
 	},

@@ -315,6 +315,8 @@ class FakeBackend {
 	cmd_window_adjust_size() {}
 	cmd_window_set_zoom() {}
 	cmd_window_toggle_devtools() {}
+	cmd_app_closing() {}
+	cmd_app_close_cancelled() {}
 	cmd_app_still_closing() {}
 	cmd_dev_log() {}
 	cmd_dev_run_test_script() {}

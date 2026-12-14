@@ -14,8 +14,9 @@ function NewHub() {
 	// Various state we have to keep track of...
 
 	hub.loaders = [];									// The loaders can have shutdown() called on them to stop ASAP.
-	hub.request_ids = {pgn: 0, book: 0, pieces: 0, background: 0};		// Tauri: see new_request()
-	hub.engine_start_error_shown = false;		// Tauri: see engine_start()
+	hub.request_ids = {pgn: 0, book: 0, pieces: 0, background: 0, engine: 0};		// Tauri: see new_request()
+	hub.engineconfig_reloads = 0;						// Tauri: how many calls of reload_engineconfig() are waiting for the file.
+	hub.quitting = false;								// Tauri: so things that were waiting when we quit can tell.
 	hub.book = null;									// Either a Polyglot buffer, or an array of {key, move, weight}.
 	hub.pgndata = null;									// Object representing the loaded PGN file.
 	hub.engine_choices = [];							// Made by show_fast_engine_chooser() when needed.
@@ -1373,7 +1374,15 @@ let hub_props = {
 
 	reload_engineconfig: async function() {
 		if (fs.refresh_known_file) {
-			await fs.refresh_known_file(engineconfig_io.filepath);		// Tauri: or we'd just get what was in the file at startup.
+			this.engineconfig_reloads++;								// Tauri: see save_engineconfig()
+			try {
+				await fs.refresh_known_file(engineconfig_io.filepath);	// Tauri: or we'd just get what was in the file at startup.
+			} finally {
+				this.engineconfig_reloads--;
+			}
+			if (this.quitting) {
+				return;
+			}
 		}
 		[load_err2, engineconfig] = engineconfig_io.load();
 		if (load_err2) {
@@ -1387,12 +1396,11 @@ let hub_props = {
 
 	switch_engine: async function(filename) {
 		this.set_behaviour("halt");
-		if (await this.engine_start(filename)) {
+		let result = await this.engine_start(filename);
+		if (result) {
 			config.path = filename;
-		} else {
-			if (!this.engine_start_error_shown) {		// Tauri: one alert about it is enough.
-				alert("Failed to start this engine.");
-			}
+		} else if (result === false) {				// Tauri: it can also be null, see engine_start()
+			alert("Failed to start this engine.");
 			this.engine.send_ack_engine();
 		}
 	},
@@ -1400,26 +1408,43 @@ let hub_props = {
 	restart_engine: async function() {
 		this.engine.warn_send_fail = false;			// Don't want "send failed" warnings from old engine any more.
 		this.set_behaviour("halt");
-		if (await this.engine_start(config.path)) {
+		let result = await this.engine_start(config.path);
+		if (result) {
 			// pass
-		} else {
-			if (!this.engine_start_error_shown) {
-				alert("Failed to restart the engine.");
-			}
+		} else if (result === false) {				// Tauri: it can also be null, see engine_start()
+			alert("Failed to restart the engine.");
 			this.engine.send_ack_engine();
 		}
 	},
 
-	engine_start: async function(filepath, blue_fail) {		// Tauri: is async (returns a promise of true / false).
+	// Tauri: is async. It returns a promise of:
+	//
+	//		true		The engine started, and is now this.engine
+	//		false		It didn't, and (unless blue_fail) the caller should say so.
+	//		null		It didn't, and there's nothing for the caller to say: either the user has already
+	//					been shown the reason, or a newer call of engine_start() overtook this one.
+	//
+	// Since each call waits for things, 2 calls can overlap, e.g. if the user picks an engine while
+	// another is still being launched. The most recent call is the one that counts: an older call
+	// gives up when it notices, shutting down its engine if it had got as far as launching one.
 
-		this.engine_start_error_shown = false;
+	engine_start: async function(filepath, blue_fail) {
+
+		let request_id = this.new_request("engine");
 
 		if (!filepath || typeof filepath !== "string" || await FileExists(filepath) === false) {
+			if (this.request_is_stale("engine", request_id)) {
+				return null;
+			}
 			if (blue_fail && !load_err1 && !load_err2) {
 				this.err_receive(`<span class="blue">${messages.engine_not_present}</span>`);
 				this.err_receive("");
 			}
 			return false;
+		}
+
+		if (this.request_is_stale("engine", request_id)) {
+			return null;
 		}
 
 		let args = engineconfig[filepath] ? engineconfig[filepath].args : [];
@@ -1439,18 +1464,26 @@ let hub_props = {
 		// the engine we already have. The reason for any failure gets shown by the "error" handler in
 		// engine.setup, so our caller needn't put up an alert of its own.
 
-		if (await new_engine.wait_for_spawn() === false) {
-			new_engine.have_quit = true;
-			this.engine_start_error_shown = true;
-			if (blue_fail && !load_err1 && !load_err2) {
-				this.err_receive(`<span class="blue">${messages.engine_failed_to_start}</span>`);
-				this.err_receive("");
+		let spawned = await new_engine.wait_for_spawn();
+		let stale = this.request_is_stale("engine", request_id);
+
+		if (!spawned || stale) {
+			if (spawned) {
+				new_engine.shutdown();
+			} else {
+				new_engine.have_quit = true;
+				if (blue_fail && !load_err1 && !load_err2) {
+					this.err_receive(`<span class="blue">${messages.engine_failed_to_start}</span>`);
+					this.err_receive("");
+				}
 			}
-			this.engine.send_ack_engine();			// Since the failed engine's setup changed some menu check marks...
-			for (let key of GUI_WANTS_TO_KNOW) {
-				this.engine.send_ack_setoption(key);
+			if (!this.quitting) {
+				this.engine.send_ack_engine();		// Since the abandoned engine's setup changed some menu check marks...
+				for (let key of GUI_WANTS_TO_KNOW) {
+					this.engine.send_ack_setoption(key);
+				}
 			}
-			return false;
+			return null;
 		}
 
 		this.engine.shutdown();
@@ -1690,6 +1723,19 @@ let hub_props = {
 	// ---------------------------------------------------------------------------------------------------------------------
 	// Loading PGN...
 
+	// Tauri: to be called whenever the user replaces the game by some means other than opening a file. A
+	// file that's still being opened (which takes a while, if it's on a slow drive) must not then turn
+	// up and replace whatever they've done since.
+
+	cancel_pgn_loading: function() {
+		this.new_request("pgn");
+		for (let loader of this.loaders) {
+			if (loader.type === "pgn") {
+				loader.shutdown();
+			}
+		}
+	},
+
 	open: async function(filename) {							// Tauri: is async, because of the file checks.
 
 		if (filename === __dirname || filename === ".") {		// Can happen when extra args are passed to main process. Silently return.
@@ -1887,16 +1933,10 @@ let hub_props = {
 			return;
 		}
 
-		this.new_request("pgn");			// Tauri: so that any open() still waiting on the filesystem knows it's been superseded.
+		this.cancel_pgn_loading();			// Tauri: was just the shutdown of loaders.
 
 		let buf = Buffer.from(s);
 		console.log(`Loading PGN from string...`);
-
-		for (let loader of this.loaders) {
-			if (loader.type === "pgn") {
-				loader.shutdown();
-			}
-		}
 
 		let loader = NewFastPGNLoader(buf, (err, pgndata) => {
 			if (!err) {
@@ -1931,6 +1971,8 @@ let hub_props = {
 			alert(err);
 			return;
 		}
+
+		this.cancel_pgn_loading();			// Tauri
 
 		this.tree.replace_tree(NewRoot(board));
 		this.position_changed(true, true);
@@ -2174,6 +2216,7 @@ let hub_props = {
 		n = EventPathN(event, "pgn_chooser_");
 		if (typeof n === "number") {
 			if (this.pgndata && n >= 0 && n < this.pgndata.count()) {
+				this.cancel_pgn_loading();		// Tauri
 				this.load_pgn_object(this.pgndata.getrecord(n));
 			}
 			return;
@@ -2398,7 +2441,13 @@ let hub_props = {
 			directory = null;
 		}
 		let loaded = await images.load_from(directory || path.join(__dirname, "pieces"));
-		if (!loaded || this.request_is_stale("pieces", request_id)) {
+		if (this.request_is_stale("pieces", request_id)) {
+			return;
+		}
+		if (loaded === false) {									// Tauri: some file was unreadable or not an image; we still have the old set.
+			alert(messages.pieces_failed_to_load);
+		}
+		if (!loaded) {
 			return;
 		}
 		this.forget_piece_draws();
@@ -2489,6 +2538,9 @@ let hub_props = {
 	},
 
 	save_engineconfig: function() {
+		if (this.engineconfig_reloads > 0) {		// Tauri: the user wants what's in the file, and we haven't even read it yet.
+			return;									// Saving what we have would destroy it.
+		}
 		if (!load_err2) {							// If the config file was broken, never save to it, let the user fix it.
 			engineconfig_io.save(engineconfig);
 		}
@@ -2498,6 +2550,8 @@ let hub_props = {
 	// Misc...
 
 	quit: function() {
+		this.quitting = true;						// Tauri: nothing that's still waiting for a file or a process should act once we're here.
+		this.new_request("engine");
 		this.engine.shutdown();
 		this.save_config();
 		this.save_engineconfig();

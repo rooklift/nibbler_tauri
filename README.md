@@ -66,10 +66,12 @@ Everything is marked with a comment containing `Tauri:`. In summary:
 	* `main.js` awaits its open / save dialogs (11 places).
 	* In `95_hub.js`, the methods that checked whether a file exists or how big it is before using it are now `async`: `engine_start`, `switch_engine`, `restart_engine`, `reload_engineconfig`, `open`, `load_polyglot_book`, `load_pgn_book`, `change_piece_set`, `change_background`, `run_script`.
 	* `FileExceedsGigabyte()` in `20_utils.js` is async, and there's a new `FileExists()`.
-	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs.
+	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs. A custom piece set is only used once all 12 images have loaded; if one can't be read or isn't a valid image, the set in use stays. (In the Electron version, such a file in the configured set stops Nibbler from starting.)
 * Anything that waits can be overtaken, or can fail later than it used to. So, in `95_hub.js` and `90_engine.js`:
 	* The methods that load a PGN, a book, a piece set or a board background take a request id at the start (`new_request()`), and give up if a newer request of the same sort has begun by the time their file arrives (`request_is_stale()`). Unloading the book, or loading a PGN from the clipboard, counts as a newer request.
-	* `engine_start` waits to hear that the new engine process really started (`wait_for_spawn()`) before shutting down the old engine, and keeps the old one if it didn't.
+	* `engine_start` waits to hear that the new engine process really started (`wait_for_spawn()`) before shutting down the old engine, and keeps the old one if it didn't. It takes a request id too, so if two launches overlap, the one asked for last is the one that ends up running. It can return `null` as well as `true` / `false`, meaning "failed, but there's nothing the caller need tell the user".
+	* Starting a new game, loading a FEN, or picking a game from the PGN chooser cancels any PGN file that is still being opened (`cancel_pgn_loading()`), so it can't turn up late and replace the new game. This one goes slightly beyond the Electron version, which has the same race while a file is being read.
+	* `save_engineconfig` does nothing while a reload of `engines.json` is waiting for the file, since what's on disk is what the user wants.
 	* `run_script` won't send a script to an engine other than the one that was running when the script was chosen.
 	* A failed write to the engine arrives as an `error` event on its stdin, and is reported like a failed `send()`.
 * `nibbler.html` loads the shim, the modules and `main.js` with script tags, and turns off spellcheck for the FEN box. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
@@ -93,7 +95,7 @@ The first commit in this repo is the upstream source, unmodified, so `git diff e
 
 * **Keyboard shortcuts** on Windows and Linux are handled by the shim rather than by the menu system, because native menus don't reliably see keypresses that happen inside a webview. The effect should be the same, including that keys do their normal job when you're typing in the FEN box. On Linux the shortcut is shown in brackets after the menu item's name. On the Mac, shortcuts are native, except for the arrow keys, Home and End, which are handled by the shim for the sake of the FEN box.
 * **Engines are killed when Nibbler exits**, if they haven't gone within a second or so of being sent `quit`.
-* **Quitting waits for files to be written.** A PGN or config save that's still in progress when you quit is allowed to finish (up to a limit of a minute, in case of a dead network drive), rather than being cut off.
+* **Quitting waits for files to be written.** A PGN or config save that's still in progress when you quit is allowed to finish (up to a limit of a minute, in case of a dead network drive), rather than being cut off. And if a game turns out not to have saved, Nibbler shows the error and doesn't quit, so you can save it somewhere else.
 * **A failed engine launch leaves the previous engine running**, where Electron Nibbler would be left with no working engine.
 * **"Disable hardware acceleration"** works on Windows and Linux, but can't be done on the Mac.
 * **"Use unique logfile each time"** always uses the suffix `a`, since it can't check synchronously which names are taken. Two logs started in the same second would collide.

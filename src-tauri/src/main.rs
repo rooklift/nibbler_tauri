@@ -18,7 +18,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,8 +49,7 @@ struct AppState {
 	engines: Mutex<HashMap<u32, Engine>>,
 	next_engine_id: AtomicU32,
 	check_items: Mutex<HashMap<String, CheckMenuItem<Wry>>>,
-	close_timer_started: AtomicBool,
-	last_sign_of_life: Mutex<Option<Instant>>,		// While closing: when the JS last said it was still busy.
+	close_watch: Mutex<CloseWatch>,
 }
 
 fn err_string<E: std::fmt::Display>(err: E) -> String {
@@ -564,47 +563,115 @@ fn app_exit(app: AppHandle, window: WebviewWindow) {
 	app.exit(0);
 }
 
-// The user wants to close the app. We never just close; instead the JS is told about it, gets a
-// chance to save the config and so on, and then calls app_exit().
+// The user wants to close the app. We never just close; instead the JS gets a chance to finish
+// writing files, save the config and so on, and then calls app_exit().
 //
 // But if the JS has hung, we must quit by ourselves. We decide it has hung if a few seconds pass
 // without it either finishing or telling us (via app_still_closing) that it's still writing files.
 // There's also an overall limit, in case a write is stuck forever, e.g. on a dead network drive.
+//
+// Closing can begin in 2 ways: the user closes the window, which we see first and tell the JS about
+// (request_close), or the user picks Quit from the menu, which the JS handles and tells us about
+// (app_closing). The JS may also call the whole thing off (app_close_cancelled), which it does if
+// it finds that a game failed to save.
 
 const CLOSE_PATIENCE: Duration = Duration::from_millis(3500);
 const CLOSE_LIMIT: Duration = Duration::from_secs(60);
 
-fn request_close(app: &AppHandle) {
+#[derive(Default)]
+struct CloseWatch {
+	generation: u64,						// Changes each time a close begins or is called off.
+	times: Option<(Instant, Instant)>,		// While closing: when that began, and the JS's last sign of life.
+}
 
-	let _ = app.emit("nibbler-close-requested", ());
+#[derive(Debug, PartialEq)]
+enum Verdict {
+	Wait,
+	GiveUp,			// The JS has had long enough: quit without it.
+	CalledOff,		// The close this watcher was watching is no longer happening.
+}
 
-	let state = app.state::<AppState>();
+impl CloseWatch {
 
-	if !state.close_timer_started.swap(true, Ordering::SeqCst) {
+	// Returns the generation to watch if a new watcher is needed, or None if one is already watching.
 
-		let started = Instant::now();
-		*state.last_sign_of_life.lock().unwrap() = Some(started);
+	fn begin(&mut self, now: Instant) -> Option<u64> {
+		if self.times.is_some() {
+			return None;
+		}
+		self.generation += 1;
+		self.times = Some((now, now));
+		Some(self.generation)
+	}
 
-		let app = app.clone();
+	fn sign_of_life(&mut self, now: Instant) {
+		if let Some((_, last)) = self.times.as_mut() {
+			*last = now;
+		}
+	}
 
-		std::thread::spawn(move || {
-			loop {
-				std::thread::sleep(Duration::from_millis(250));
-				let last = app.state::<AppState>().last_sign_of_life.lock().unwrap().unwrap_or(started);
-				if last.elapsed() > CLOSE_PATIENCE || started.elapsed() > CLOSE_LIMIT {
-					break;
+	fn call_off(&mut self) {
+		self.generation += 1;
+		self.times = None;
+	}
+
+	fn verdict(&self, generation: u64, now: Instant) -> Verdict {
+		match self.times {
+			Some((started, last)) if generation == self.generation => {
+				if now.duration_since(last) > CLOSE_PATIENCE || now.duration_since(started) > CLOSE_LIMIT {
+					Verdict::GiveUp
+				} else {
+					Verdict::Wait
 				}
 			}
-			eprintln!("Webview seems unresponsive, quitting anyway.");
-			kill_all_engines(&app);
-			app.exit(0);
-		});
+			_ => Verdict::CalledOff,
+		}
 	}
+}
+
+fn start_close_watch(app: &AppHandle) {
+
+	let generation = match app.state::<AppState>().close_watch.lock().unwrap().begin(Instant::now()) {
+		Some(generation) => generation,
+		None => return,
+	};
+
+	let app = app.clone();
+
+	std::thread::spawn(move || {
+		loop {
+			std::thread::sleep(Duration::from_millis(250));
+			let verdict = app.state::<AppState>().close_watch.lock().unwrap().verdict(generation, Instant::now());
+			match verdict {
+				Verdict::Wait => {}
+				Verdict::CalledOff => return,
+				Verdict::GiveUp => break,
+			}
+		}
+		eprintln!("Webview seems unresponsive, quitting anyway.");
+		kill_all_engines(&app);
+		app.exit(0);
+	});
+}
+
+fn request_close(app: &AppHandle) {
+	let _ = app.emit("nibbler-close-requested", ());
+	start_close_watch(app);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn app_closing(app: AppHandle) {
+	start_close_watch(&app);
 }
 
 #[tauri::command(rename_all = "snake_case")]
 fn app_still_closing(state: State<AppState>) {
-	*state.last_sign_of_life.lock().unwrap() = Some(Instant::now());
+	state.close_watch.lock().unwrap().sign_of_life(Instant::now());
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn app_close_cancelled(state: State<AppState>) {
+	state.close_watch.lock().unwrap().call_off();
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -802,7 +869,9 @@ fn main() {
 			window_set_title,
 			window_toggle_devtools,
 			app_exit,
+			app_closing,
 			app_still_closing,
+			app_close_cancelled,
 			dev_log,
 			dev_run_test_script,
 		])
@@ -908,5 +977,44 @@ mod tests {
 	fn missing_files_are_distinguishable_from_other_failures() {
 		assert!(fs_err_string(std::io::Error::from(ErrorKind::NotFound)).starts_with("ENOENT"));
 		assert!(!fs_err_string(std::io::Error::from(ErrorKind::PermissionDenied)).starts_with("ENOENT"));
+	}
+
+	#[test]
+	fn close_watch_gives_up_on_silence_but_not_while_there_are_signs_of_life() {
+		let t0 = Instant::now();
+		let secs = Duration::from_secs;
+		let mut watch = CloseWatch::default();
+		let generation = watch.begin(t0).unwrap();
+		assert_eq!(watch.verdict(generation, t0 + secs(3)), Verdict::Wait);
+		assert_eq!(watch.verdict(generation, t0 + secs(4)), Verdict::GiveUp);
+		watch.sign_of_life(t0 + secs(3));
+		assert_eq!(watch.verdict(generation, t0 + secs(4)), Verdict::Wait);
+		watch.sign_of_life(t0 + secs(58));
+		assert_eq!(watch.verdict(generation, t0 + secs(59)), Verdict::Wait);
+		watch.sign_of_life(t0 + secs(60));
+		assert_eq!(watch.verdict(generation, t0 + secs(61)), Verdict::GiveUp);		// The overall limit.
+	}
+
+	#[test]
+	fn close_watch_needs_only_one_watcher_per_close() {
+		let t0 = Instant::now();
+		let mut watch = CloseWatch::default();
+		assert!(watch.begin(t0).is_some());
+		assert!(watch.begin(t0).is_none());
+	}
+
+	#[test]
+	fn close_watch_can_be_called_off_and_begun_again() {
+		let t0 = Instant::now();
+		let secs = Duration::from_secs;
+		let mut watch = CloseWatch::default();
+		let first = watch.begin(t0).unwrap();
+		watch.call_off();
+		assert_eq!(watch.verdict(first, t0 + secs(100)), Verdict::CalledOff);
+		watch.sign_of_life(t0 + secs(100));											// Means nothing when not closing.
+		let second = watch.begin(t0 + secs(200)).unwrap();
+		assert_eq!(watch.verdict(first, t0 + secs(201)), Verdict::CalledOff);		// The old watcher must not act on the new close.
+		assert_eq!(watch.verdict(second, t0 + secs(201)), Verdict::Wait);
+		assert_eq!(watch.verdict(second, t0 + secs(204)), Verdict::GiveUp);
 	}
 }

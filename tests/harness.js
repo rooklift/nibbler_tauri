@@ -70,6 +70,7 @@ async function until(fn, timeout = 3000, what = "condition") {
 //						e.g. {"config.json": {error: "Access denied"}}
 //		prepare			function(backend, paths) called before the page loads
 //		wait_for_engine	whether to wait for the engine handshake before returning (default true)
+//		image_load_ms	how long images take to load (default 0, i.e. they load on the next turn of the event loop)
 
 async function start(options = {}) {
 
@@ -212,7 +213,10 @@ async function start(options = {}) {
 			window.HTMLCanvasElement.prototype.getContext = () => fake_context;
 			window.HTMLCanvasElement.prototype.toDataURL = () => "data:image/png;base64,AAAA";
 
-			// jsdom doesn't load images. Pretend that they load a moment after their source is set.
+			// jsdom doesn't load images. Pretend that they load a moment after their source is set -
+			// or fail to, if made from a file whose contents are the string "(corrupt)".
+
+			let blobs = new Map();
 
 			Object.defineProperty(window.HTMLImageElement.prototype, "src", {
 				get: function() {
@@ -220,12 +224,20 @@ async function start(options = {}) {
 				},
 				set: function(value) {
 					this.__src = String(value);
-					setTimeout(() => this.dispatchEvent(new window.Event("load")), 0);
+					let blob = blobs.get(this.__src);
+					let contents = blob ? blob.text() : Promise.resolve("");
+					contents.then((text) => {
+						setTimeout(() => this.dispatchEvent(new window.Event(text === "(corrupt)" ? "error" : "load")), options.image_load_ms || 0);
+					});
 				},
 			});
 
 			let next_blob = 1;
-			window.URL.createObjectURL = () => `blob:fake/${next_blob++}`;
+			window.URL.createObjectURL = (blob) => {
+				let url = `blob:fake/${next_blob++}`;
+				blobs.set(url, blob);
+				return url;
+			};
 			window.URL.revokeObjectURL = (url) => {
 				(backend.revoked_urls = backend.revoked_urls || []).push(url);
 			};

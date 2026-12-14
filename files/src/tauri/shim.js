@@ -364,23 +364,53 @@
 		return ret;
 	}
 
+	// Anything that looks at a file must first wait for any write to that same file which is still in
+	// the queue - or, having just saved a game, one could open it and get what the file used to hold.
+
+	const last_write_to = new Map();			// path --> promise, for paths with writes outstanding.
+
+	function after_writes_to(filepath) {
+		return last_write_to.get(path.normalize(filepath)) || Promise.resolve();
+	}
+
 	function write_file(filepath, data) {
-		return fs_enqueue(() => {
+		let writing = fs_enqueue(() => {
 			if (typeof data === "string") {
 				return invoke("fs_write_text", {path: filepath, text: data});
 			} else {
 				return invoke("fs_write_bytes", {path: filepath, bytes: Array.from(data)});
 			}
-		}).catch((err) => {
+		});
+		let key = path.normalize(filepath);
+		let settled = writing.catch(() => {});
+		last_write_to.set(key, settled);
+		settled.then(() => {
+			if (last_write_to.get(key) === settled) {
+				last_write_to.delete(key);
+			}
+		});
+		return writing.catch((err) => {
 			throw fs_error(err, filepath);
 		});
 	}
 
 	function read_file(filepath) {
-		return invoke("fs_read", {path: filepath}).then((data) => {
+		return after_writes_to(filepath).then(() => invoke("fs_read", {path: filepath})).then((data) => {
 			return Buffer.from(data);
 		}, (err) => {
 			throw fs_error(err, filepath);
+		});
+	}
+
+	// A game that failed to save, which the user hasn't been told about yet, is a reason not to quit.
+	// See BrowserWindow.close().
+
+	let unseen_save_failures = 0;
+
+	function report_save_failure(err) {
+		unseen_save_failures++;
+		electron.dialog.showMessageBox(null, {message: err.toString(), title: "Alert"}).catch(() => {}).then(() => {
+			unseen_save_failures--;
 		});
 	}
 
@@ -438,7 +468,7 @@
 			write_file(filepath, data).catch((err) => {
 				console.log(err.toString());
 				if (!is_own_file) {
-					electron.dialog.showMessageBox(null, {message: err.toString(), title: "Alert"});
+					report_save_failure(err);
 				}
 			});
 		},
@@ -530,7 +560,7 @@
 			},
 
 			stat: (filepath) => {
-				return invoke("fs_size", {path: filepath}).then((size) => {
+				return after_writes_to(filepath).then(() => invoke("fs_size", {path: filepath})).then((size) => {
 					if (typeof size !== "number") {
 						throw new Error(`ENOENT: no such file or directory, stat '${filepath}'`);
 					}
@@ -539,7 +569,7 @@
 			},
 
 			access: (filepath) => {
-				return invoke("fs_exists", {path: filepath}).then((exists) => {
+				return after_writes_to(filepath).then(() => invoke("fs_exists", {path: filepath})).then((exists) => {
 					if (!exists) {
 						throw new Error(`ENOENT: no such file or directory, access '${filepath}'`);
 					}
@@ -556,7 +586,7 @@
 
 		refresh_known_file: (filepath) => {
 			filepath = path.normalize(filepath);
-			return fs_queue.then(() => read_file(filepath)).then((buf) => {
+			return read_file(filepath).then((buf) => {
 				known_files.set(filepath, {text: buf.toString()});
 			}, (err) => {
 				known_files.set(filepath, err.code === "ENOENT" ? {missing: true} : {error: err.message});
@@ -804,12 +834,16 @@
 		]);
 	}
 
-	// Once the user has asked to close, the native side will quit all by itself if it thinks we have
-	// hung. So while we're legitimately busy writing things, we keep telling it so.
+	// Once we start closing, the native side will quit all by itself if it thinks we have hung (or
+	// after a minute, regardless). So it must be told that we're closing - it only knows by itself
+	// if the user closed the window, not if they used the Quit menu item - and then, while we're
+	// legitimately busy writing things, we keep telling it so.
 
 	let closing_heartbeat = null;
+	let closing_announced = Promise.resolve();
 
-	function start_closing_heartbeat() {
+	function announce_closing() {
+		closing_announced = invoke("app_closing").catch(() => {});
 		if (closing_heartbeat === null) {
 			closing_heartbeat = setInterval(() => {
 				if (fs_pending > 0) {
@@ -817,6 +851,12 @@
 				}
 			}, 500);
 		}
+	}
+
+	function announce_not_closing() {
+		clearInterval(closing_heartbeat);
+		closing_heartbeat = null;
+		closing_announced.then(() => invoke("app_close_cancelled")).catch(() => {});
 	}
 
 	class BrowserWindow extends Emitter {
@@ -828,6 +868,8 @@
 
 			this.options = options || {};
 			this.destroyed = false;
+			this.close_is_waiting = false;
+			this.close_has_begun = false;
 
 			this.webContents = new Emitter();
 
@@ -923,11 +965,43 @@
 			return this.destroyed;
 		}
 
+		// In Electron this emits "close", and closes unless a handler prevents it. main.js prevents it the
+		// first time, tells the renderer to quit - which shuts down the engine and saves the config - and
+		// closes for real once that's done.
+		//
+		// But we don't let any of that begin until writes already under way are finished. In Electron
+		// they would be: its writes are synchronous, so a save has either worked or shown its error
+		// before the user can do anything else. If a game has failed to save, and the user hasn't seen
+		// the message about it yet, the close is called off. They can try again.
+
 		close() {
-			if (this.destroyed) {
+
+			if (this.destroyed || this.close_is_waiting) {
 				return;
 			}
-			start_closing_heartbeat();
+
+			if (this.close_has_begun) {
+				this.close_now();
+				return;
+			}
+
+			this.close_is_waiting = true;
+			announce_closing();
+
+			fs_idle().then(() => {
+				return new Promise(resolve => setTimeout(resolve, 0));		// So that whoever asked for a write has heard how it went.
+			}).then(() => {
+				this.close_is_waiting = false;
+				if (unseen_save_failures > 0) {
+					announce_not_closing();
+				} else {
+					this.close_has_begun = true;
+					this.close_now();
+				}
+			});
+		}
+
+		close_now() {
 			let event = {
 				defaultPrevented: false,
 				preventDefault: function() {
