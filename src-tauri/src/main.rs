@@ -266,14 +266,6 @@ fn fs_mkdir(path: String) -> Result<(), String> {
 	fs::create_dir_all(&path).map_err(err_string)
 }
 
-// Returns the first of the candidate paths which doesn't exist yet, or else the fallback.
-// (Used for the "unique logfile each time" option.)
-
-#[tauri::command(rename_all = "snake_case")]
-fn fs_first_unused(candidates: Vec<String>, fallback: String) -> String {
-	candidates.into_iter().find(|p| !Path::new(p).exists()).unwrap_or(fallback)
-}
-
 // ------------------------------------------------------------------------------------------------
 // Menu
 //
@@ -521,7 +513,10 @@ fn window_set_zoom(window: WebviewWindow, zoom: f64) -> Result<(), String> {
 #[tauri::command(rename_all = "snake_case")]
 fn window_show(window: WebviewWindow) -> Result<(), String> {
 	window.show().map_err(err_string)?;
-	window.set_focus().map_err(err_string)
+	window.set_focus().map_err(err_string)?;
+	let webview: &tauri::Webview = window.as_ref();
+	let _ = webview.set_focus();			// So the page gets keypresses straight away, without needing a click.
+	Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -737,7 +732,6 @@ fn main() {
 			fs_size,
 			fs_readdir,
 			fs_mkdir,
-			fs_first_unused,
 			menu_set,
 			menu_set_checked,
 			dialog_open,

@@ -319,9 +319,9 @@
 		return ret;
 	}
 
-	function fs_error(err, path) {
-		let ret = new Error(typeof err === "string" ? `${err} (${path})` : describe(err));
-		ret.path = path;
+	function fs_error(err, filepath) {
+		let ret = new Error(typeof err === "string" ? `${err} (${filepath})` : describe(err));
+		ret.path = filepath;
 		return ret;
 	}
 
