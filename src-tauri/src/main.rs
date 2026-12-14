@@ -679,6 +679,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
 	// The window starts hidden with a default size. The JS will size it according to the config,
 	// set the menu, and then show it.
 
+	#[allow(unused_mut)]			// It's only mutated on some platforms.
 	let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("nibbler.html".into()))
 		.title("Nibbler")
 		.inner_size(1280.0, 835.0)
