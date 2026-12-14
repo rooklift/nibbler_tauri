@@ -197,27 +197,34 @@
 		const seps_regex = win ? /[\\/]+/ : /\/+/;
 		const trailing_seps_regex = win ? /[\\/]+$/ : /\/+$/;
 
-		// Split into the root - e.g. "/" or "C:\" or "C:" or "\\server\share\" or "" - and the rest.
+		// Split into the root - e.g. "/" or "C:\\" or "C:" or "\\\\server\\share\\" or "" - and the rest.
 
 		function split_root(p) {
+			let n = 0;
 			if (!win) {
-				return p.startsWith("/") ? ["/", p.slice(1)] : ["", p];
-			}
-			let m = /^[a-zA-Z]:/.exec(p);
-			if (m) {
-				if (p[2] === "\\" || p[2] === "/") {
-					return [m[0] + "\\", p.slice(3)];
+				n = p.startsWith("/") ? 1 : 0;
+			} else if (/^[a-zA-Z]:/.test(p)) {
+				n = (p[2] === "\\" || p[2] === "/") ? 3 : 2;
+			} else {
+				let m = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]?/.exec(p);
+				if (m) {
+					n = m[0].length;
+				} else {
+					n = (p[0] === "\\" || p[0] === "/") ? 1 : 0;
 				}
-				return [m[0], p.slice(2)];
 			}
-			m = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/.exec(p);
-			if (m) {
-				return [m[0].replace(/\//g, "\\") + "\\", p.slice(m[0].length)];
+			return [p.slice(0, n), p.slice(n)];
+		}
+
+		function normalize_root(root) {
+			if (!win) {
+				return root;
 			}
-			if (p[0] === "\\" || p[0] === "/") {
-				return ["\\", p.slice(1)];
+			root = root.replace(/\//g, "\\");
+			if (root.startsWith("\\\\") && !root.endsWith("\\")) {
+				root += "\\";
 			}
-			return ["", p];
+			return root;
 		}
 
 		function last_sep_index(s) {
@@ -231,6 +238,7 @@
 
 			normalize: (p) => {
 				let [root, rest] = split_root(p);
+				root = normalize_root(root);
 				let absolute = root !== "" && root.endsWith(sep);
 				let parts = [];
 				for (let part of rest.split(seps_regex)) {

@@ -267,6 +267,12 @@ window.addEventListener("error", (event) => {
 	alert(messages.uncaught_exception);
 }, {once: true});
 
+// Tauri: some hub methods are now async, and an exception inside one of those shows up as this instead...
+
+window.addEventListener("unhandledrejection", (event) => {
+	alert(messages.uncaught_exception);
+}, {once: true});
+
 // Forced garbage collection. For reasons I can't begin to fathom, Node isn't
 // garbage collecting everything, and the heaps seems to grow and grow. It's
 // not what you would call a memory leak, since manually triggering the GC
