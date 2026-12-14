@@ -172,6 +172,38 @@ test("if a new engine fails to launch, the old engine stays", async () => {
 	});
 });
 
+test("if the configured engine fails to launch at startup, the GUI still works", async () => {
+
+	let options = {
+		wait_for_engine: false,
+		prepare: (backend) => {
+			backend.fail("engine_spawn", "spawn: Permission denied (os error 13)");
+		},
+	};
+
+	await with_app(options, async (app) => {
+
+		await until(() => app.backend.alerts.some(s => s.includes("Permission denied")), 3000, "the reason to be shown");
+		await until(() => app.window.document.getElementById("infobox").textContent.includes("failed to start"), 3000, "the message in the infobox");
+		assert.equal(app.backend.engines.length, 0);
+
+		// The board is drawn, moves can be made, and asking for analysis does no harm...
+
+		app.hub.move("e2e4");
+		app.hub.set_behaviour("analysis_free");
+		await until(() => app.window.document.getElementById("fenbox").value.startsWith("rnbqkbnr/pppppppp/8/8/4P3"), 3000, "the move to be shown");
+
+		// And a working engine can then be chosen...
+
+		app.backend.failures.length = 0;
+		app.hub.set_behaviour("halt");
+		await app.hub.switch_engine(app.paths.other_engine);
+		await until(() => app.hub.engine.ever_received_readyok, 3000, "the new engine's handshake");
+		assert.equal(app.config.path, app.paths.other_engine);
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
 test("switching engine works, and shuts down the old one", async () => {
 
 	await with_app({}, async (app) => {
