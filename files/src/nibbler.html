@@ -25,7 +25,8 @@
 
 		</div>
 
-		<input type="text" id="fenbox" value="">
+		<!-- Tauri: Electron Nibbler turns off spellcheck for the whole window; here we must do it per element. -->
+		<input type="text" id="fenbox" value="" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off">
 
 		<div id="movelist"></div>
 

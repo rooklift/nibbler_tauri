@@ -66,8 +66,9 @@ Everything is marked with a comment containing `Tauri:`. In summary:
 	* In `95_hub.js`, the methods that checked whether a file exists or how big it is before using it are now `async`: `engine_start`, `switch_engine`, `restart_engine`, `reload_engineconfig`, `open`, `load_polyglot_book`, `load_pgn_book`, `change_piece_set`, `change_background`, `run_script`.
 	* `FileExceedsGigabyte()` in `20_utils.js` is async, and there's a new `FileExists()`.
 	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs.
-* `nibbler.html` loads the shim, the modules and `main.js` with script tags. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
+* `nibbler.html` loads the shim, the modules and `main.js` with script tags, and turns off spellcheck for the FEN box. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
 * `nibbler.css` has `-webkit-user-select` alongside `user-select`, which WebKit needs.
+* `99_start.js` also shows the "uncaught exception" alert for unhandled promise rejections, since that's what an exception in an async method is.
 * The About box says Tauri.
 
 The async changes are written with Node's real `fs.promises` API and Electron's real promise-returning dialogs, so they aren't Tauri-specific as such.
