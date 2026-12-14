@@ -83,11 +83,11 @@ let alert = (msg) => {
 
 // Get the images loading...........................................
 
-if (images.validate_folder(config.override_piece_directory)) {
-	images.load_from(config.override_piece_directory);
-} else {
-	images.load_from(path.join(__dirname, "pieces"));
-}
+// Tauri: validate_folder() is async.
+
+images.validate_folder(config.override_piece_directory).then((ok) => {
+	images.load_from(ok ? config.override_piece_directory : path.join(__dirname, "pieces"));
+});
 
 // Standard options, for either type of engine......................
 // Note that UCI_Chess960 is handled specially by engine.js

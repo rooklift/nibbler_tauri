@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("config_io", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const electron = require("electron");
 const fs = require("fs");
 const path = require("path");
@@ -320,3 +322,5 @@ exports.create_if_needed = (cfg) => {
 
 	exports.save(cfg);
 };
+
+});

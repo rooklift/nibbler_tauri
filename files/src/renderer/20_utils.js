@@ -689,9 +689,13 @@ function StringIsNumeric(s) {
 	return true;
 }
 
-function FileExceedsGigabyte(filename, multiplier = 1) {
+function FileExists(filename) {							// Tauri: async replacement for fs.existsSync()
+	return fs.promises.access(filename).then(() => true, () => false);
+}
+
+async function FileExceedsGigabyte(filename, multiplier = 1) {		// Tauri: is async, callers must await.
 	try {
-		let filesize = fs.statSync(filename).size;
+		let filesize = (await fs.promises.stat(filename)).size;
 		if (filesize >= 1073741824 * multiplier) {
 			return true;
 		} else {

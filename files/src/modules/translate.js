@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("translate", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const translations = require("./translations");
 
 let startup_language = null;
@@ -30,3 +32,4 @@ exports.all_languages = function() {
 	return Object.keys(translations);
 }
 
+});

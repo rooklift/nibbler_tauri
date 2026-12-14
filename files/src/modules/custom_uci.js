@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("custom_uci", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const electron = require("electron");
 const fs = require("fs");
 const path = require("path");
@@ -60,3 +62,5 @@ exports.create_if_needed = () => {
 		console.log(err.toString());
 	}
 };
+
+});

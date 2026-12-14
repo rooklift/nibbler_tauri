@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("running_as_electron", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const path = require("path");
 
 // Is there not a better way? Perhaps some Electron API somewhere?
@@ -7,3 +9,5 @@ const path = require("path");
 module.exports = () => {
 	return path.basename(process.argv[0]).toLowerCase().includes("electron");
 };
+
+});

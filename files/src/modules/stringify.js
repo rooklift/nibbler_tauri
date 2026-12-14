@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("stringify", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 // Given anything, create a string from it.
 // Helps with sending messages over IPC, displaying alerts, etc.
 
@@ -25,3 +27,5 @@ module.exports = (msg) => {
 
 	}
 };
+
+});

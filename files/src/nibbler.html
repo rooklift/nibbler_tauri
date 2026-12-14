@@ -2,8 +2,7 @@
 <html>
 <head>
 	<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-	<!-- https://content-security-policy.com/ -->
-	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://www.chessdb.cn https://explorer.lichess.org">
+	<!-- Tauri: the Content-Security-Policy is set in src-tauri/tauri.conf.json -->
 	<title>Nibbler</title>
 	<link rel="stylesheet" type="text/css" href="nibbler.css">
 </head>
@@ -48,6 +47,29 @@
 	<!-- Most of our components are fairly well encapsulated and could be in
 	module form. Still, for the time being we have everything in one namespace
 	and so load them in a particular order... -->
+
+	<!-- Tauri: the shim provides lookalikes of the Node and Electron APIs. Then come the modules and
+	main.js, which in Electron would be loaded by require() and by Electron itself, respectively. -->
+
+	<script src="tauri/shim.js"></script>
+
+	<script src="modules/alert_main.js"></script>
+	<script src="modules/background.js"></script>
+	<script src="modules/config_io.js"></script>
+	<script src="modules/custom_uci.js"></script>
+	<script src="modules/debork_json.js"></script>
+	<script src="modules/empty.js"></script>
+	<script src="modules/engineconfig_io.js"></script>
+	<script src="modules/images.js"></script>
+	<script src="modules/messages.js"></script>
+	<script src="modules/running_as_electron.js"></script>
+	<script src="modules/stringify.js"></script>
+	<script src="modules/translate.js"></script>
+	<script src="modules/translations.js"></script>
+
+	<script src="main.js"></script>
+
+	<!-- The renderer... -->
 
 	<script src="renderer/10_globals.js"></script>
 	<script src="renderer/20_utils.js"></script>

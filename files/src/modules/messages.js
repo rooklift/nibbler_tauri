@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("messages", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const config_io = require("./config_io");
 const engineconfig_io = require("./engineconfig_io");
 
@@ -129,3 +131,4 @@ setting options.`;
 exports.lichess_token_needed = `This likely will not work until you set a Lichess \
 API token.`;
 
+});

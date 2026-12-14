@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("alert_main", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 // Exports a function we use to draw alert messages.
 // To be used in the main process only (so when the renderer needs to make an alert, it sends the message to main via IPC).
 
@@ -56,3 +58,5 @@ module.exports = function(...args) {							// Can be called as  (msg)  or as  (w
 		}
 	}
 };
+
+});

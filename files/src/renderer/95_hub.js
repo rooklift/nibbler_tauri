@@ -1356,7 +1356,10 @@ let hub_props = {
 	// ---------------------------------------------------------------------------------------------------------------------
 	// Engine startup...
 
-	reload_engineconfig: function() {
+	reload_engineconfig: async function() {
+		if (fs.refresh_known_file) {
+			await fs.refresh_known_file(engineconfig_io.filepath);		// Tauri: or we'd just get what was in the file at startup.
+		}
 		[load_err2, engineconfig] = engineconfig_io.load();
 		if (load_err2) {
 			alert(load_err2);
@@ -1364,9 +1367,9 @@ let hub_props = {
 		this.restart_engine();
 	},
 
-	switch_engine: function(filename) {
+	switch_engine: async function(filename) {
 		this.set_behaviour("halt");
-		if (this.engine_start(filename)) {
+		if (await this.engine_start(filename)) {
 			config.path = filename;
 		} else {
 			alert("Failed to start this engine.");
@@ -1374,10 +1377,10 @@ let hub_props = {
 		}
 	},
 
-	restart_engine: function() {
+	restart_engine: async function() {
 		this.engine.warn_send_fail = false;			// Don't want "send failed" warnings from old engine any more.
 		this.set_behaviour("halt");
-		if (this.engine_start(config.path)) {
+		if (await this.engine_start(config.path)) {
 			// pass
 		} else {
 			alert("Failed to restart the engine.");
@@ -1385,9 +1388,9 @@ let hub_props = {
 		}
 	},
 
-	engine_start: function(filepath, blue_fail) {
+	engine_start: async function(filepath, blue_fail) {		// Tauri: is async (returns a promise of true / false).
 
-		if (!filepath || typeof filepath !== "string" || fs.existsSync(filepath) === false) {
+		if (!filepath || typeof filepath !== "string" || await FileExists(filepath) === false) {
 			if (blue_fail && !load_err1 && !load_err2) {
 				this.err_receive(`<span class="blue">${messages.engine_not_present}</span>`);
 				this.err_receive("");
@@ -1645,15 +1648,15 @@ let hub_props = {
 	// ---------------------------------------------------------------------------------------------------------------------
 	// Loading PGN...
 
-	open: function(filename) {
+	open: async function(filename) {							// Tauri: is async, because of the file checks.
 
 		if (filename === __dirname || filename === ".") {		// Can happen when extra args are passed to main process. Silently return.
 			return;
 		}
-		if (fs.existsSync(filename) === false) {				// Can happen when extra args are passed to main process. Silently return.
+		if (await FileExists(filename) === false) {				// Can happen when extra args are passed to main process. Silently return.
 			return;
 		}
-		if (!config.ignore_filesize_limits && FileExceedsGigabyte(filename, 2)) {
+		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 2)) {
 			alert(messages.file_too_big);
 			return;
 		}
@@ -1726,9 +1729,9 @@ let hub_props = {
 		this.send_ack_book();
 	},
 
-	load_polyglot_book: function(filename) {
+	load_polyglot_book: async function(filename) {
 
-		if (!config.ignore_filesize_limits && FileExceedsGigabyte(filename, 2)) {
+		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 2)) {
 			alert(messages.file_too_big);
 			this.send_ack_book();
 			return;
@@ -1763,9 +1766,9 @@ let hub_props = {
 		this.loaders.push(loader);
 	},
 
-	load_pgn_book: function(filename) {
+	load_pgn_book: async function(filename) {
 
-		if (!config.ignore_filesize_limits && FileExceedsGigabyte(filename, 0.02)) {
+		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 0.02)) {
 			alert(messages.pgn_book_too_big);
 			this.send_ack_book();
 			return;
@@ -2318,27 +2321,26 @@ let hub_props = {
 		this.rebuild_sizes();
 	},
 
-	change_piece_set: function(directory) {
+	change_piece_set: async function(directory) {				// Tauri: is async, as are the images functions.
 		if (directory) {
-			if (images.validate_folder(directory) === false) {
+			if (await images.validate_folder(directory) === false) {
 				alert(messages.invalid_pieces_directory);
 				return;
 			}
-			images.load_from(directory);
+			await images.load_from(directory);
 		} else {
 			directory = null;
-			images.load_from(path.join(__dirname, "pieces"));
+			await images.load_from(path.join(__dirname, "pieces"));
 		}
 		this.friendly_draws = New2DArray(8, 8, null);
 		this.enemy_draws = New2DArray(8, 8, null);
 		config["override_piece_directory"] = directory;
 	},
 
-	change_background: function(file, config_save = true) {
-		if (file && fs.existsSync(file)) {
-			let img = new Image();
-			img.src = file;			// Automagically gets converted to "file:///C:/foo/bar/whatever.png"
-			boardsquares.style["background-image"] = `url("${img.src}")`;
+	change_background: async function(file, config_save = true) {
+		let url = file ? await images.file_url(file) : null;	// Tauri: a webview can't just use the file path. This is null if file can't be read.
+		if (url) {
+			boardsquares.style["background-image"] = `url("${url}")`;
 		} else {
 			boardsquares.style["background-image"] = background(config.light_square, config.dark_square, config.square_size);
 		}
@@ -2452,13 +2454,13 @@ let hub_props = {
 		console.log("[\n" + text_lines.join(",\n") + "\n]");
 	},
 
-	run_script: function(filename) {
+	run_script: async function(filename) {
 
 		const disallowed = ["position", "go", "stop", "ponderhit", "quit"];
 
 		let buf;
 		try {
-			buf = fs.readFileSync(filename);
+			buf = await fs.promises.readFile(filename);
 		} catch (err) {
 			alert(err);
 			return;

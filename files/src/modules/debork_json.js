@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("debork_json", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 function replace_all(s, search, replace) {
 	if (!s.includes(search)) {					// Seems to improve speed overall.
 		return s;
@@ -31,3 +33,5 @@ function debork_json(s) {
 }
 
 module.exports = debork_json;
+
+});

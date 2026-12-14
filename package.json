@@ -1,0 +1,15 @@
+{
+	"name": "nibbler-tauri",
+	"private": true,
+	"version": "2.5.9",
+	"description": "Build tooling for the Tauri port of Nibbler. The app itself has no JS dependencies.",
+	"license": "GPL-3.0",
+	"scripts": {
+		"tauri": "tauri",
+		"dev": "tauri dev",
+		"build": "tauri build"
+	},
+	"devDependencies": {
+		"@tauri-apps/cli": "^2"
+	}
+}

@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("background", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 function background(light, dark, square_size) {
 
 	let c = document.createElement("canvas");
@@ -20,3 +22,5 @@ function background(light, dark, square_size) {
 }
 
 module.exports = background;
+
+});

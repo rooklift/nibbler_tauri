@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("main", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const electron = require("electron");
 
 // The docs are a bit vague but it seems there's a limited timeframe
@@ -44,8 +46,19 @@ translate.register_startup_language(config.language);
 // showSaveDialog or showOpenDialog without a callback, but in Electron 6 this no
 // longer works and we must call new functions. So find out if they exist...
 
-const save_dialog = electron.dialog.showSaveDialogSync || electron.dialog.showSaveDialog;
-const open_dialog = electron.dialog.showOpenDialogSync || electron.dialog.showOpenDialog;
+//
+// Tauri: there are no sync dialogs in a webview, so we use the promise-returning dialogs, wrapped
+// so they resolve to what the sync versions would have returned. Callers must await.
+
+const save_dialog = async (...args) => {
+	let o = await electron.dialog.showSaveDialog(...args);
+	return o.canceled ? undefined : o.filePath;
+};
+
+const open_dialog = async (...args) => {
+	let o = await electron.dialog.showOpenDialog(...args);
+	return o.canceled ? undefined : o.filePaths;
+};
 
 // Note that as the user adjusts menu items, our copy of the config will become
 // out of date. The renderer is responsible for having an up-to-date copy.
@@ -355,7 +368,7 @@ function menu_build() {
 				{
 					label: translate.t("About"),
 					click: () => {
-						let s = `Nibbler ${electron.app.getVersion()} in Electron ${process.versions.electron}\n\n`;
+						let s = `Nibbler ${electron.app.getVersion()} in Tauri ${process.versions.tauri}\n\n`;
 						s += `Engine: ${loaded_engine}\nWeights: ${loaded_weights || loaded_evalfile || "<auto>"}`;
 						alert(win, s);
 					}
@@ -383,8 +396,8 @@ function menu_build() {
 				{
 					label: translate.t("Open PGN..."),
 					accelerator: "CommandOrControl+O",
-					click: () => {
-						let files = open_dialog(win, {
+					click: async () => {
+						let files = await open_dialog(win, {
 							defaultPath: config.pgn_dialog_folder,
 							properties: ["openFile"],
 							filters: [{name: "PGN", extensions: ["pgn"]}, {name: "All files", extensions: ["*"]}]
@@ -423,12 +436,12 @@ function menu_build() {
 				{
 					label: translate.t("Save this game..."),
 					accelerator: "CommandOrControl+S",
-					click: () => {
+					click: async () => {
 						if (config.save_enabled !== true) {		// Note: exact test for true, not just any truthy value
 							alert(win, messages.save_not_enabled);
 							return;
 						}
-						let file = save_dialog(win, {
+						let file = await save_dialog(win, {
 							defaultPath: config.pgn_dialog_folder,
 							filters: [{name: "PGN", extensions: ["pgn"]}, {name: "All files", extensions: ["*"]}]
 						});
@@ -1638,8 +1651,8 @@ function menu_build() {
 					submenu: [
 						{
 							label: translate.t("Choose pieces folder..."),
-							click: () => {
-								let folders = open_dialog(win, {
+							click: async () => {
+								let folders = await open_dialog(win, {
 									defaultPath: config.pieces_dialog_folder,
 									properties: ["openDirectory"]
 								});
@@ -1680,8 +1693,8 @@ function menu_build() {
 					submenu: [
 						{
 							label: translate.t("Choose background image..."),
-							click: () => {
-								let files = open_dialog(win, {
+							click: async () => {
+								let files = await open_dialog(win, {
 									defaultPath: config.background_dialog_folder,
 									properties: ["openFile"]
 								});
@@ -2254,8 +2267,8 @@ function menu_build() {
 					label: translate.t("Choose engine..."),
 					type: "checkbox",
 					checked: false,
-					click: () => {
-						let files = open_dialog(win, {
+					click: async () => {
+						let files = await open_dialog(win, {
 							defaultPath: config.engine_dialog_folder,
 							properties: ["openFile"]
 						});
@@ -2291,8 +2304,8 @@ function menu_build() {
 							label: translate.t("Lc0 WeightsFile..."),
 							type: "checkbox",
 							checked: false,
-							click: () => {
-								let files = open_dialog(win, {
+							click: async () => {
+								let files = await open_dialog(win, {
 									defaultPath: config.weights_dialog_folder,
 									properties: ["openFile"]
 								});
@@ -2318,8 +2331,8 @@ function menu_build() {
 							label: translate.t("Stockfish EvalFile..."),
 							type: "checkbox",
 							checked: false,
-							click: () => {
-								let files = open_dialog(win, {
+							click: async () => {
+								let files = await open_dialog(win, {
 									defaultPath: config.evalfile_dialog_folder,
 									properties: ["openFile"]
 								});
@@ -2668,8 +2681,8 @@ function menu_build() {
 					label: translate.t("Choose Syzygy path..."),
 					type: "checkbox",
 					checked: false,
-					click: () => {
-						let folders = open_dialog(win, {
+					click: async () => {
+						let folders = await open_dialog(win, {
 							defaultPath: config.syzygy_dialog_folder,
 							properties: ["openDirectory", "multiSelections"]
 						});
@@ -3895,8 +3908,8 @@ function menu_build() {
 					label: translate.t("Use Polyglot book..."),
 					type: "checkbox",
 					checked: false,
-					click: () => {
-						let files = open_dialog(win, {
+					click: async () => {
+						let files = await open_dialog(win, {
 							defaultPath: config.book_dialog_folder,
 							properties: ["openFile"],
 							filters: [{name: "Polyglot", extensions: ["bin"]}, {name: "All files", extensions: ["*"]}]
@@ -3920,8 +3933,8 @@ function menu_build() {
 					label: translate.t("Use PGN book..."),
 					type: "checkbox",
 					checked: false,
-					click: () => {
-						let files = open_dialog(win, {
+					click: async () => {
+						let files = await open_dialog(win, {
 							defaultPath: config.book_dialog_folder,
 							properties: ["openFile"],
 							filters: [{name: "PGN", extensions: ["pgn"]}, {name: "All files", extensions: ["*"]}]
@@ -4601,8 +4614,8 @@ function menu_build() {
 							label: translate.t("Use logfile..."),
 							type: "checkbox",
 							checked: typeof config.logfile === "string" && config.logfile !== "",
-							click: () => {
-								let file = save_dialog(win, {});
+							click: async () => {
+								let file = await save_dialog(win, {});
 								if (typeof file === "string" && file.length > 0) {
 									win.webContents.send("call", {
 										fn: "set_logfile",
@@ -4819,3 +4832,7 @@ function set_one_check(state, ...menupath) {
 		item.checked = state;
 	}
 }
+
+});
+
+require("./main");		// Tauri: actually run the above.

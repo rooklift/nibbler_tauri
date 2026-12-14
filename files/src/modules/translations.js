@@ -1,5 +1,7 @@
 "use strict";
 
+nibbler_define("translations", function(require, module, exports) {		// Tauri: see tauri/shim.js
+
 const config_io = require("./config_io");
 const engineconfig_io = require("./engineconfig_io");
 
@@ -3743,3 +3745,5 @@ checker();
 
 
 module.exports = translations;
+
+});

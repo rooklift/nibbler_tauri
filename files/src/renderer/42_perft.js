@@ -67,12 +67,12 @@ function Perft(fen, depth) {
 	return val;
 }
 
-function PerftFileTest(filename, depth, verbose = false) {
+async function PerftFileTest(filename, depth, verbose = false) {		// Tauri: is async
 
 	if (!filename || !depth) throw "Need filename and depth";
 
 	let starttime = performance.now();
-	let contents = fs.readFileSync(filename).toString();
+	let contents = (await fs.promises.readFile(filename)).toString();
 	let lines = contents.split("\n").map(z => z.trim()).filter(z => z !== "");
 
 	for (let n = 0; n < lines.length; n++) {
