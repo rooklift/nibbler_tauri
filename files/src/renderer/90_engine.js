@@ -421,6 +421,21 @@ function NewEngine(hub) {
 			alert(err);
 		});
 
+		// Tauri: sending to the engine is asynchronous, so a failure can't be caught by send() - instead it
+		// arrives here. Without this, the GUI would sit there showing a search that never started.
+
+		this.exe.stdin.on("error", (err) => {
+			if (this.have_quit) return;
+			Log("(stdin error) " + err.toString());
+			if (this.warn_send_fail) {
+				alert(messages.send_fail);
+				this.warn_send_fail = false;
+			}
+			if (this.hub.engine === this) {
+				this.hub.set_behaviour("halt");
+			}
+		});
+
 		this.scanner = readline.createInterface({
 			input: this.exe.stdout,
 			output: undefined,
@@ -472,6 +487,16 @@ function NewEngine(hub) {
 		});
 
 		return true;
+	};
+
+	// Tauri: launching a process is asynchronous. This returns a promise of true once the process has
+	// definitely started, or false if it failed to. Call only after setup() has returned true.
+
+	eng.wait_for_spawn = function() {
+		return new Promise((resolve) => {
+			this.exe.once("spawn", () => resolve(true));
+			this.exe.once("error", () => resolve(false));
+		});
 	};
 
 	eng.shutdown = function() {				// Note: Don't reuse the engine object.

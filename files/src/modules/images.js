@@ -6,7 +6,11 @@ nibbler_define("images", function(require, module, exports) {		// Tauri: see tau
 // an image source, nor check synchronously whether files exist. The built-in pieces are loaded via a
 // normal relative URL. For a custom folder, we read each file and make a blob URL from it.
 //
-// Therefore validate_folder() and load_from() return promises.
+// Therefore validate_folder() and load_from() return promises - although loading the built-in pieces
+// does all of its work at once, before returning.
+//
+// The rule that keeps the rest of Nibbler safe is that once startup() has been called, there is always
+// a complete set of sprites: a new set only replaces the old one when every sprite of it exists.
 
 const fs = require("fs");
 const path = require("path");
@@ -34,13 +38,18 @@ function piece_basename(c) {			// e.g. "K" for white king, "_K" for black king
 let sprites = {
 
 	loads: 0,
+	load_id: 0,
+	busy: false,						// True while startup() is still deciding which set to use.
+	current_board_url: null,
+	release_delay: 10000,
 
 	fully_loaded: function() {
-		return this.loads === 12;
+		return this.loads === 12 && !this.busy;
 	},
 
 	// Given the path of any image file, returns a promise of a URL that can be used as an image source.
-	// The promise resolves to null if the file can't be read.
+	// The promise resolves to null if the file can't be read. When the URL is no longer needed it
+	// should be passed to release_url().
 
 	file_url: function(filepath) {
 		if (typeof filepath !== "string" || filepath === "") {
@@ -52,6 +61,27 @@ let sprites = {
 		}, () => {
 			return null;
 		});
+	},
+
+	// Blob URLs keep their data in memory until revoked. We wait a while before revoking, since
+	// something on screen may still be using the old image until the next redraw.
+
+	release_url: function(url) {
+		if (typeof url === "string" && url.startsWith("blob:")) {
+			setTimeout(() => {
+				URL.revokeObjectURL(url);
+			}, sprites.release_delay);
+		}
+	},
+
+	// For the board background: like file_url(), but also releases whatever URL this returned last
+	// time, there being only one board. Call with null when reverting to the normal board.
+
+	board_url: async function(filepath) {
+		let url = await sprites.file_url(filepath);
+		sprites.release_url(sprites.current_board_url);
+		sprites.current_board_url = url;
+		return url;
 	},
 
 	validate_folder: async function(directory) {
@@ -69,16 +99,41 @@ let sprites = {
 		return true;
 	},
 
-	// The promise returned resolves once every sprite has had its source set (not when the images have
-	// actually finished loading - for that, see fully_loaded).
+	// To be called once, as early as possible. The built-in pieces are set up before this returns.
+	// Then, if there's a valid custom folder, its pieces replace them; until that's settled one way
+	// or the other, fully_loaded() is false. Returns a promise of whether the custom set got used.
+
+	startup: function(override_directory) {
+
+		sprites.load_from(builtin_directory);
+
+		if (typeof override_directory !== "string") {
+			return Promise.resolve(false);
+		}
+
+		sprites.busy = true;
+
+		return sprites.validate_folder(override_directory).then((ok) => {
+			return ok ? sprites.load_from(override_directory) : false;
+		}).catch((err) => {
+			console.log(err);
+			return false;
+		}).then((replaced) => {
+			sprites.busy = false;
+			return replaced;
+		});
+	},
+
+	// The promise returned resolves once the sprites have been replaced - which is not the same as their
+	// images having finished loading; for that, see fully_loaded() - with true, or with false if some
+	// later call overtook this one, in which case this one did nothing.
 
 	load_from: async function(directory) {
 
 		let new_sprites = Object.create(null);
-		let load_id = (sprites.load_id || 0) + 1;
-
-		sprites.load_id = load_id;
-		sprites.loads = 0;
+		let load_id = ++sprites.load_id;
+		let loaded = 0;						// Some images may well finish loading before we've made the others.
+		let installed = false;
 
 		for (let c of "KkQqRrBbNnPp") {
 
@@ -93,14 +148,19 @@ let sprites = {
 					src = await sprites.file_url(path.join(directory, `${base}.png`));
 				}
 				if (sprites.load_id !== load_id) {			// Some other call to load_from() has happened meanwhile.
-					return;
+					sprites.release_url(src);
+					for (let img of Object.values(new_sprites)) {
+						sprites.release_url(img.src);
+					}
+					return false;
 				}
 			}
 
 			let img = new Image();
 			img.addEventListener("load", () => {
-				if (sprites.load_id === load_id) {
-					sprites.loads++;
+				loaded++;
+				if (installed && sprites.load_id === load_id) {
+					sprites.loads = loaded;
 				}
 			}, {once: true});
 			img.addEventListener("error", () => {console.log(`Failed to load image ${base}.svg or ${base}.png`);}, {once: true});
@@ -116,8 +176,16 @@ let sprites = {
 		// Only now replace the old sprites, so the drawing code always has a full set...
 
 		for (let c of "KkQqRrBbNnPp") {
+			if (sprites[c]) {
+				sprites.release_url(sprites[c].src);
+			}
 			sprites[c] = new_sprites[c];
 		}
+
+		sprites.loads = loaded;
+		installed = true;
+
+		return true;
 	},
 };
 

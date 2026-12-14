@@ -14,6 +14,8 @@ function NewHub() {
 	// Various state we have to keep track of...
 
 	hub.loaders = [];									// The loaders can have shutdown() called on them to stop ASAP.
+	hub.request_ids = {pgn: 0, book: 0, pieces: 0, background: 0};		// Tauri: see new_request()
+	hub.engine_start_error_shown = false;		// Tauri: see engine_start()
 	hub.book = null;									// Either a Polyglot buffer, or an array of {key, move, weight}.
 	hub.pgndata = null;									// Object representing the loaded PGN file.
 	hub.engine_choices = [];							// Made by show_fast_engine_chooser() when needed.
@@ -1356,6 +1358,19 @@ let hub_props = {
 	// ---------------------------------------------------------------------------------------------------------------------
 	// Engine startup...
 
+	// Tauri: various methods that were synchronous now have to wait for the filesystem, part-way through.
+	// By the time such a method resumes, the user may have asked for something else of the same sort (e.g.
+	// loaded a different PGN, or cancelled a book load) and the stale request must not then overrule the
+	// newer one. So such methods get an id at the start, and check it's still current after each wait...
+
+	new_request: function(type) {
+		return ++this.request_ids[type];
+	},
+
+	request_is_stale: function(type, id) {
+		return this.request_ids[type] !== id;
+	},
+
 	reload_engineconfig: async function() {
 		if (fs.refresh_known_file) {
 			await fs.refresh_known_file(engineconfig_io.filepath);		// Tauri: or we'd just get what was in the file at startup.
@@ -1363,6 +1378,9 @@ let hub_props = {
 		[load_err2, engineconfig] = engineconfig_io.load();
 		if (load_err2) {
 			alert(load_err2);
+		}
+		if (!engineconfig[this.engine.filepath]) {						// Tauri: the restart is no longer instant, and meanwhile
+			engineconfig[this.engine.filepath] = engineconfig_io.newentry();		// the running engine must have an entry.
 		}
 		this.restart_engine();
 	},
@@ -1372,7 +1390,9 @@ let hub_props = {
 		if (await this.engine_start(filename)) {
 			config.path = filename;
 		} else {
-			alert("Failed to start this engine.");
+			if (!this.engine_start_error_shown) {		// Tauri: one alert about it is enough.
+				alert("Failed to start this engine.");
+			}
 			this.engine.send_ack_engine();
 		}
 	},
@@ -1383,12 +1403,16 @@ let hub_props = {
 		if (await this.engine_start(config.path)) {
 			// pass
 		} else {
-			alert("Failed to restart the engine.");
+			if (!this.engine_start_error_shown) {
+				alert("Failed to restart the engine.");
+			}
 			this.engine.send_ack_engine();
 		}
 	},
 
 	engine_start: async function(filepath, blue_fail) {		// Tauri: is async (returns a promise of true / false).
+
+		this.engine_start_error_shown = false;
 
 		if (!filepath || typeof filepath !== "string" || await FileExists(filepath) === false) {
 			if (blue_fail && !load_err1 && !load_err2) {
@@ -1407,6 +1431,24 @@ let hub_props = {
 			if (blue_fail && !load_err1 && !load_err2) {
 				this.err_receive(`<span class="blue">${messages.engine_failed_to_start}</span>`);
 				this.err_receive("");
+			}
+			return false;
+		}
+
+		// Tauri: launching is asynchronous, so we find out here whether it really worked - before we give up
+		// the engine we already have. The reason for any failure gets shown by the "error" handler in
+		// engine.setup, so our caller needn't put up an alert of its own.
+
+		if (await new_engine.wait_for_spawn() === false) {
+			new_engine.have_quit = true;
+			this.engine_start_error_shown = true;
+			if (blue_fail && !load_err1 && !load_err2) {
+				this.err_receive(`<span class="blue">${messages.engine_failed_to_start}</span>`);
+				this.err_receive("");
+			}
+			this.engine.send_ack_engine();			// Since the failed engine's setup changed some menu check marks...
+			for (let key of GUI_WANTS_TO_KNOW) {
+				this.engine.send_ack_setoption(key);
 			}
 			return false;
 		}
@@ -1653,11 +1695,16 @@ let hub_props = {
 		if (filename === __dirname || filename === ".") {		// Can happen when extra args are passed to main process. Silently return.
 			return;
 		}
+		let request_id = this.new_request("pgn");
+
 		if (await FileExists(filename) === false) {				// Can happen when extra args are passed to main process. Silently return.
 			return;
 		}
 		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 2)) {
 			alert(messages.file_too_big);
+			return;
+		}
+		if (this.request_is_stale("pgn", request_id)) {
 			return;
 		}
 
@@ -1720,6 +1767,7 @@ let hub_props = {
 	// Books...
 
 	unload_book: function() {
+		this.new_request("book");			// Tauri: so that any book load still waiting on the filesystem is abandoned.
 		this.book = null;
 		for (let loader of this.loaders) {
 			if (loader.type === "book") {
@@ -1731,7 +1779,13 @@ let hub_props = {
 
 	load_polyglot_book: async function(filename) {
 
-		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 2)) {
+		let request_id = this.new_request("book");
+		let too_big = !config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 2);
+
+		if (this.request_is_stale("book", request_id)) {
+			return;
+		}
+		if (too_big) {
 			alert(messages.file_too_big);
 			this.send_ack_book();
 			return;
@@ -1768,7 +1822,13 @@ let hub_props = {
 
 	load_pgn_book: async function(filename) {
 
-		if (!config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 0.02)) {
+		let request_id = this.new_request("book");
+		let too_big = !config.ignore_filesize_limits && await FileExceedsGigabyte(filename, 0.02);
+
+		if (this.request_is_stale("book", request_id)) {
+			return;
+		}
+		if (too_big) {
 			alert(messages.pgn_book_too_big);
 			this.send_ack_book();
 			return;
@@ -1826,6 +1886,8 @@ let hub_props = {
 		if (typeof s !== "string") {
 			return;
 		}
+
+		this.new_request("pgn");			// Tauri: so that any open() still waiting on the filesystem knows it's been superseded.
 
 		let buf = Buffer.from(s);
 		console.log(`Loading PGN from string...`);
@@ -2322,23 +2384,38 @@ let hub_props = {
 	},
 
 	change_piece_set: async function(directory) {				// Tauri: is async, as are the images functions.
+		let request_id = this.new_request("pieces");
 		if (directory) {
-			if (await images.validate_folder(directory) === false) {
+			let valid = await images.validate_folder(directory);
+			if (this.request_is_stale("pieces", request_id)) {
+				return;
+			}
+			if (valid === false) {
 				alert(messages.invalid_pieces_directory);
 				return;
 			}
-			await images.load_from(directory);
 		} else {
 			directory = null;
-			await images.load_from(path.join(__dirname, "pieces"));
 		}
-		this.friendly_draws = New2DArray(8, 8, null);
-		this.enemy_draws = New2DArray(8, 8, null);
+		let loaded = await images.load_from(directory || path.join(__dirname, "pieces"));
+		if (!loaded || this.request_is_stale("pieces", request_id)) {
+			return;
+		}
+		this.forget_piece_draws();
 		config["override_piece_directory"] = directory;
 	},
 
+	forget_piece_draws: function() {							// Tauri: so the next draw uses the current piece images.
+		this.friendly_draws = New2DArray(8, 8, null);
+		this.enemy_draws = New2DArray(8, 8, null);
+	},
+
 	change_background: async function(file, config_save = true) {
-		let url = file ? await images.file_url(file) : null;	// Tauri: a webview can't just use the file path. This is null if file can't be read.
+		let request_id = this.new_request("background");
+		let url = await images.board_url(file);					// Tauri: a webview can't just use the file path. This is null if there's no file or it can't be read.
+		if (this.request_is_stale("background", request_id)) {
+			return;
+		}
 		if (url) {
 			boardsquares.style["background-image"] = `url("${url}")`;
 		} else {
@@ -2458,11 +2535,18 @@ let hub_props = {
 
 		const disallowed = ["position", "go", "stop", "ponderhit", "quit"];
 
+		let engine = this.engine;			// Tauri: the script is for this engine, which might not be the engine by the time the file is read.
+
 		let buf;
 		try {
 			buf = await fs.promises.readFile(filename);
 		} catch (err) {
 			alert(err);
+			return;
+		}
+
+		if (engine !== this.engine) {
+			console.log(`Not running script, the engine changed meanwhile: ${filename}`);
 			return;
 		}
 

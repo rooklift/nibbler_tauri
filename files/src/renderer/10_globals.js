@@ -83,10 +83,14 @@ let alert = (msg) => {
 
 // Get the images loading...........................................
 
-// Tauri: validate_folder() is async.
+// Tauri: the built-in pieces are available immediately, so there's never a time when drawing a piece
+// can fail. A custom set takes a while to check and load; if it replaces pieces which have already been
+// drawn, the hub (if it exists by then) has to be told to draw them afresh.
 
-images.validate_folder(config.override_piece_directory).then((ok) => {
-	images.load_from(ok ? config.override_piece_directory : path.join(__dirname, "pieces"));
+images.startup(config.override_piece_directory).then((replaced) => {
+	if (replaced && typeof hub !== "undefined") {
+		hub.forget_piece_draws();
+	}
 });
 
 // Standard options, for either type of engine......................

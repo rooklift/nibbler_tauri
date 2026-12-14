@@ -1,8 +1,8 @@
 name: Build
 
-# Builds Nibbler for Windows, Mac and Linux, and attaches the results to the workflow run as
-# downloadable artifacts. Runs when something relevant is pushed to main, or manually from the
-# Actions tab.
+# Runs the tests, builds Nibbler for Windows, Mac and Linux, and attaches the results to the
+# workflow run as downloadable artifacts. Runs when something relevant is pushed to main, or
+# manually from the Actions tab.
 
 on:
   workflow_dispatch:
@@ -11,6 +11,7 @@ on:
     paths:
       - "files/src/**"
       - "src-tauri/**"
+      - "tests/**"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/build.yml"
@@ -65,6 +66,13 @@ jobs:
           restore-keys: cargo-${{ matrix.name }}-
 
       - run: npm ci
+
+      - run: npm test
+
+      - name: Test the native side (Linux)
+        if: matrix.name == 'linux'
+        working-directory: src-tauri
+        run: cargo test
 
       - run: npx tauri build ${{ matrix.args }}
 

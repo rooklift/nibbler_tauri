@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -50,10 +50,23 @@ struct AppState {
 	next_engine_id: AtomicU32,
 	check_items: Mutex<HashMap<String, CheckMenuItem<Wry>>>,
 	close_timer_started: AtomicBool,
+	last_sign_of_life: Mutex<Option<Instant>>,		// While closing: when the JS last said it was still busy.
 }
 
 fn err_string<E: std::fmt::Display>(err: E) -> String {
 	err.to_string()
+}
+
+// The JS needs to be able to tell "there's no such file" apart from every other sort of failure,
+// since treating a file that merely couldn't be read as nonexistent is how config files get
+// overwritten with defaults. So that case gets a recognisable message.
+
+fn fs_err_string(err: std::io::Error) -> String {
+	if err.kind() == ErrorKind::NotFound {
+		"ENOENT: no such file or directory".to_string()
+	} else {
+		err.to_string()
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -67,6 +80,7 @@ fn err_string<E: std::fmt::Display>(err: E) -> String {
 enum EngineEvent {
 	Stdout { data: String },
 	Stderr { data: String },
+	StdinError { message: String },			// Writing to the engine failed; nothing more can be sent to it.
 	Exit { code: Option<i32> },
 }
 
@@ -133,11 +147,19 @@ fn engine_spawn(
 	// Writer thread: so that a slow / stuck engine can never block the GUI.
 	// When the Engine struct is dropped, the channel closes, and so does the engine's stdin.
 
+	// If a write fails, the JS has to be told, or it will carry on thinking the engine is working.
+
 	let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+	let stdin_channel = on_event.clone();
+
+	// The engine must be in the registry before the thread which will eventually remove it exists.
+
+	state.engines.lock().unwrap().insert(id, Engine { child: child.clone(), stdin_tx });
 
 	std::thread::spawn(move || {
 		for s in stdin_rx {
-			if stdin.write_all(s.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+			if let Err(err) = stdin.write_all(s.as_bytes()).and_then(|_| stdin.flush()) {
+				let _ = stdin_channel.send(EngineEvent::StdinError { message: err.to_string() });
 				break;
 			}
 		}
@@ -171,8 +193,6 @@ fn engine_spawn(
 		app.state::<AppState>().engines.lock().unwrap().remove(&id);
 		let _ = on_event.send(EngineEvent::Exit { code });
 	});
-
-	state.engines.lock().unwrap().insert(id, Engine { child, stdin_tx });
 
 	Ok(id)
 }
@@ -222,7 +242,7 @@ fn kill_all_engines(app: &AppHandle) {
 
 #[tauri::command(async, rename_all = "snake_case")]
 fn fs_read(path: String) -> Result<Response, String> {
-	fs::read(&path).map(Response::new).map_err(err_string)			// The JS receives an ArrayBuffer.
+	fs::read(&path).map(Response::new).map_err(fs_err_string)		// The JS receives an ArrayBuffer.
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -251,14 +271,18 @@ fn fs_size(path: String) -> Option<u64> {				// None if the file doesn't exist (
 	fs::metadata(&path).ok().map(|m| m.len())
 }
 
-#[tauri::command(rename_all = "snake_case")]
-fn fs_readdir(path: String) -> Result<Vec<String>, String> {
+fn read_dir_names(path: &Path) -> std::io::Result<Vec<String>> {
 	let mut names = Vec::new();
-	for entry in fs::read_dir(&path).map_err(err_string)? {
-		names.push(entry.map_err(err_string)?.file_name().to_string_lossy().into_owned());
+	for entry in fs::read_dir(path)? {
+		names.push(entry?.file_name().to_string_lossy().into_owned());
 	}
 	names.sort();
 	Ok(names)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn fs_readdir(path: String) -> Result<Vec<String>, String> {
+	read_dir_names(Path::new(&path)).map_err(fs_err_string)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -541,22 +565,46 @@ fn app_exit(app: AppHandle, window: WebviewWindow) {
 }
 
 // The user wants to close the app. We never just close; instead the JS is told about it, gets a
-// chance to save the config and so on, and then calls app_exit(). But if the JS has hung, we quit
-// by ourselves after a few seconds.
+// chance to save the config and so on, and then calls app_exit().
+//
+// But if the JS has hung, we must quit by ourselves. We decide it has hung if a few seconds pass
+// without it either finishing or telling us (via app_still_closing) that it's still writing files.
+// There's also an overall limit, in case a write is stuck forever, e.g. on a dead network drive.
+
+const CLOSE_PATIENCE: Duration = Duration::from_millis(3500);
+const CLOSE_LIMIT: Duration = Duration::from_secs(60);
 
 fn request_close(app: &AppHandle) {
 
 	let _ = app.emit("nibbler-close-requested", ());
 
-	if !app.state::<AppState>().close_timer_started.swap(true, Ordering::SeqCst) {
+	let state = app.state::<AppState>();
+
+	if !state.close_timer_started.swap(true, Ordering::SeqCst) {
+
+		let started = Instant::now();
+		*state.last_sign_of_life.lock().unwrap() = Some(started);
+
 		let app = app.clone();
+
 		std::thread::spawn(move || {
-			std::thread::sleep(Duration::from_millis(3500));
+			loop {
+				std::thread::sleep(Duration::from_millis(250));
+				let last = app.state::<AppState>().last_sign_of_life.lock().unwrap().unwrap_or(started);
+				if last.elapsed() > CLOSE_PATIENCE || started.elapsed() > CLOSE_LIMIT {
+					break;
+				}
+			}
 			eprintln!("Webview seems unresponsive, quitting anyway.");
 			kill_all_engines(&app);
 			app.exit(0);
 		});
 	}
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn app_still_closing(state: State<AppState>) {
+	*state.last_sign_of_life.lock().unwrap() = Some(Instant::now());
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -601,22 +649,27 @@ fn startup_script(app: &AppHandle, user_data: &Path, hw_accel_disabled: bool) ->
 
 	let mut files = serde_json::Map::new();
 
+	// For each thing, we say either what it contains, or that it doesn't exist, or that it exists
+	// but we couldn't read it. The last 2 must not be confused: see fs_err_string().
+
 	for name in ["config.json", "engines.json"] {
-		let contents = match fs::read(user_data.join(name)) {
-			Ok(bytes) => serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()),
-			Err(_) => serde_json::Value::Null,
+		let state = match fs::read(user_data.join(name)) {
+			Ok(bytes) => serde_json::json!({"text": String::from_utf8_lossy(&bytes)}),
+			Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({"missing": true}),
+			Err(err) => serde_json::json!({"error": err.to_string()}),
 		};
-		files.insert(name.to_string(), contents);
+		files.insert(name.to_string(), state);
 	}
 
 	let mut dirs = serde_json::Map::new();
 
 	for name in ["scripts"] {
-		let names = match fs_readdir(user_data.join(name).to_string_lossy().into_owned()) {
-			Ok(names) => serde_json::json!(names),
-			Err(_) => serde_json::Value::Null,
+		let state = match read_dir_names(&user_data.join(name)) {
+			Ok(names) => serde_json::json!({"names": names}),
+			Err(err) if err.kind() == ErrorKind::NotFound => serde_json::json!({"missing": true}),
+			Err(err) => serde_json::json!({"error": err.to_string()}),
 		};
-		dirs.insert(name.to_string(), names);
+		dirs.insert(name.to_string(), state);
 	}
 
 	let scale_factor = match app.primary_monitor() {
@@ -749,6 +802,7 @@ fn main() {
 			window_set_title,
 			window_toggle_devtools,
 			app_exit,
+			app_still_closing,
 			dev_log,
 			dev_run_test_script,
 		])
@@ -779,4 +833,80 @@ fn main() {
 		}
 		_ => (),
 	});
+}
+
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+
+	use super::*;
+
+	// A reader which hands over its data in predetermined pieces, as a pipe might.
+
+	struct Pieces(Vec<Vec<u8>>);
+
+	impl Read for Pieces {
+		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+			if self.0.is_empty() {
+				return Ok(0);
+			}
+			let piece = self.0.remove(0);
+			buf[..piece.len()].copy_from_slice(&piece);
+			Ok(piece.len())
+		}
+	}
+
+	fn pumped(pieces: &[&str]) -> Vec<String> {
+		let mut sent = Vec::new();
+		pump(Pieces(pieces.iter().map(|s| s.as_bytes().to_vec()).collect()), |s| {
+			sent.push(s);
+			true
+		});
+		sent
+	}
+
+	#[test]
+	fn pump_only_sends_whole_lines() {
+		assert_eq!(pumped(&["uciok\n"]), ["uciok\n"]);
+		assert_eq!(pumped(&["info de", "pth 1\nbest", "move e2e4\n"]), ["info depth 1\n", "bestmove e2e4\n"]);
+		assert_eq!(pumped(&["a\nb\nc", "\n"]), ["a\nb\n", "c\n"]);
+	}
+
+	#[test]
+	fn pump_sends_an_unfinished_last_line_at_the_end() {
+		assert_eq!(pumped(&["readyok\nbye"]), ["readyok\n", "bye"]);
+		assert_eq!(pumped(&[]), Vec::<String>::new());
+	}
+
+	#[test]
+	fn pump_does_not_split_multibyte_characters() {
+		let text = "info string \u{00e9}\u{4e2d}\n";
+		let bytes = text.as_bytes();
+		let sent = {
+			let mut sent = Vec::new();
+			pump(Pieces(vec![bytes[..13].to_vec(), bytes[13..].to_vec()]), |s| {
+				sent.push(s);
+				true
+			});
+			sent
+		};
+		assert_eq!(sent, [text]);
+	}
+
+	#[test]
+	fn pump_stops_when_nobody_is_listening() {
+		let mut count = 0;
+		pump(Pieces(vec![b"a\n".to_vec(), b"b\n".to_vec(), b"c\n".to_vec()]), |_| {
+			count += 1;
+			false
+		});
+		assert_eq!(count, 1);
+	}
+
+	#[test]
+	fn missing_files_are_distinguishable_from_other_failures() {
+		assert!(fs_err_string(std::io::Error::from(ErrorKind::NotFound)).starts_with("ENOENT"));
+		assert!(!fs_err_string(std::io::Error::from(ErrorKind::PermissionDenied)).starts_with("ENOENT"));
+	}
 }

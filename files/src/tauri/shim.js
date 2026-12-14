@@ -131,7 +131,7 @@
 				let arr = utf8_encoder.encode(foo);
 				return new Buffer(arr.buffer, arr.byteOffset, arr.byteLength);
 			}
-			if (foo instanceof ArrayBuffer) {
+			if (foo instanceof ArrayBuffer || Object.prototype.toString.call(foo) === "[object ArrayBuffer]") {
 				return new Buffer(foo);						// Shares the memory, like in Node.
 			}
 			let ret = new Buffer(foo.length);				// Anything else array-like is copied, like in Node.
@@ -297,31 +297,70 @@
 	// fs
 
 	// The native side tells us about some things in the user data folder, by name. We store them by
-	// full path, constructed the same way that Nibbler's modules will construct it...
+	// full path, constructed the same way that Nibbler's modules will construct it.
+	//
+	// The state of each is one of:
+	//
+	//		{text: "..."}		(for files)			{names: [...]}		(for folders)
+	//		{missing: true}		It doesn't exist.
+	//		{error: "..."}		It exists but couldn't be read.
+	//
+	// The difference between the last 2 matters a great deal: if a config file can't be read, the
+	// reader must get an exception, not be told the file is absent - or Nibbler would carry on with
+	// default settings, and later save those over the user's real settings.
 
-	const known_files = new Map();									// path --> contents (string), or null if nonexistent
-	const known_dirs = new Map();									// path --> array of names, or null if nonexistent
+	const known_files = new Map();
+	const known_dirs = new Map();
 
-	for (let [name, contents] of Object.entries(startup.files)) {
-		known_files.set(path.join(startup.user_data_path, name), contents);
+	for (let [name, state] of Object.entries(startup.files)) {
+		known_files.set(path.join(startup.user_data_path, name), state);
 	}
-	for (let [name, names] of Object.entries(startup.dirs)) {
-		known_dirs.set(path.join(startup.user_data_path, name), names);
+	for (let [name, state] of Object.entries(startup.dirs)) {
+		known_dirs.set(path.join(startup.user_data_path, name), state);
 	}
 
-	// Everything that changes the filesystem goes through a single queue, so things happen in order...
+	function known_state_or_throw(state, filepath, syscall) {		// Returns the state if it's readable, else throws as Node would.
+		if (state.missing) {
+			throw fs_error(`ENOENT: no such file or directory, ${syscall} '${filepath}'`, filepath);
+		}
+		if (typeof state.error === "string") {
+			throw fs_error(`${state.error}, ${syscall} '${filepath}'`, filepath);
+		}
+		return state;
+	}
+
+	// Writes that matter - saved games, config files - go through a single queue, so they happen in
+	// order. We count them, because Nibbler must not exit while any are outstanding. (Logging is not
+	// in this queue: a slow or stuck logfile mustn't hold up, or be mistaken for, things that matter.)
 
 	let fs_queue = Promise.resolve();
+	let fs_pending = 0;
 
 	function fs_enqueue(fn) {
+		fs_pending++;
 		let ret = fs_queue.then(fn);
-		fs_queue = ret.catch(() => {});
+		fs_queue = ret.catch(() => {}).then(() => {
+			fs_pending--;
+		});
 		return ret;
 	}
 
+	async function fs_idle() {				// Resolves when every write requested so far (and any requested meanwhile) is done.
+		while (fs_pending > 0) {
+			await fs_queue;
+		}
+	}
+
 	function fs_error(err, filepath) {
-		let ret = new Error(typeof err === "string" ? `${err} (${filepath})` : describe(err));
+		if (err instanceof Error) {
+			return err;
+		}
+		let message = typeof err === "string" ? err : describe(err);
+		let ret = new Error(message.includes(filepath) ? message : `${message} (${filepath})`);
 		ret.path = filepath;
+		if (message.startsWith("ENOENT")) {
+			ret.code = "ENOENT";
+		}
 		return ret;
 	}
 
@@ -339,7 +378,7 @@
 
 	function read_file(filepath) {
 		return invoke("fs_read", {path: filepath}).then((data) => {
-			return Buffer.from(data instanceof ArrayBuffer ? data : new Uint8Array(data).buffer);
+			return Buffer.from(data);
 		}, (err) => {
 			throw fs_error(err, filepath);
 		});
@@ -349,17 +388,17 @@
 		return new Error(`${fn_name}() can't be used on ${filepath} in the Tauri version of Nibbler - use fs.promises`);
 	}
 
+	const all_streams = new Set();
+
 	const fs = {
 
 		// Sync functions. Reading only works on the files known at startup...
 
 		existsSync: (filepath) => {
 			filepath = path.normalize(filepath);
-			if (known_files.has(filepath)) {
-				return known_files.get(filepath) !== null;
-			}
-			if (known_dirs.has(filepath)) {
-				return known_dirs.get(filepath) !== null;
+			let state = known_files.get(filepath) || known_dirs.get(filepath);
+			if (state) {
+				return !state.missing;					// Note that something unreadable does exist.
 			}
 			console.log(not_available_sync("fs.existsSync", filepath).message);
 			return false;
@@ -370,11 +409,8 @@
 			if (!known_files.has(filepath)) {
 				throw not_available_sync("fs.readFileSync", filepath);
 			}
-			let contents = known_files.get(filepath);
-			if (contents === null) {
-				throw new Error(`ENOENT: no such file or directory, open '${filepath}'`);
-			}
-			return encoding ? contents : Buffer.from(contents);
+			let text = known_state_or_throw(known_files.get(filepath), filepath, "open").text;
+			return encoding ? text : Buffer.from(text);
 		},
 
 		readdirSync: (dirpath) => {
@@ -382,11 +418,7 @@
 			if (!known_dirs.has(dirpath)) {
 				throw not_available_sync("fs.readdirSync", dirpath);
 			}
-			let names = known_dirs.get(dirpath);
-			if (names === null) {
-				throw new Error(`ENOENT: no such file or directory, scandir '${dirpath}'`);
-			}
-			return Array.from(names);
+			return Array.from(known_state_or_throw(known_dirs.get(dirpath), dirpath, "scandir").names);
 		},
 
 		statSync: (filepath) => {
@@ -401,7 +433,7 @@
 			filepath = path.normalize(filepath);
 			let is_own_file = known_files.has(filepath);
 			if (is_own_file) {
-				known_files.set(filepath, typeof data === "string" ? data : utf8_decoder.decode(data));
+				known_files.set(filepath, {text: typeof data === "string" ? data : utf8_decoder.decode(data)});
 			}
 			write_file(filepath, data).catch((err) => {
 				console.log(err.toString());
@@ -413,8 +445,8 @@
 
 		mkdirSync: (dirpath) => {
 			dirpath = path.normalize(dirpath);
-			if (known_dirs.has(dirpath)) {
-				known_dirs.set(dirpath, known_dirs.get(dirpath) || []);
+			if (known_dirs.has(dirpath) && known_dirs.get(dirpath).missing) {
+				known_dirs.set(dirpath, {names: []});
 			}
 			fs_enqueue(() => invoke("fs_mkdir", {path: dirpath})).catch((err) => {
 				console.log(fs_error(err, dirpath).toString());
@@ -428,7 +460,7 @@
 		},
 
 		// A write stream, sufficient for logging. Writes are batched up while the previous batch is
-		// still being written.
+		// still being written. Each stream looks after its own ordering.
 
 		createWriteStream: (filepath, options) => {
 
@@ -437,6 +469,7 @@
 			let busy = false;
 			let failed = false;
 			let need_truncate = !(options && options.flags === "a");
+			let in_flight = Promise.resolve();
 
 			let fail = (err) => {
 				failed = true;
@@ -453,13 +486,19 @@
 				pending = [];
 				let truncate = need_truncate;
 				need_truncate = false;
-				fs_enqueue(() => invoke(truncate ? "fs_write_text" : "fs_append_text", {path: filepath, text: text})).then(() => {
+				in_flight = invoke(truncate ? "fs_write_text" : "fs_append_text", {path: filepath, text: text}).then(() => {
 					busy = false;
 					flush();
 				}, (err) => {
 					busy = false;
 					fail(err);
 				});
+			};
+
+			stream.drained = async () => {		// Not part of Node. Resolves when everything written so far is on disk (or has failed).
+				while (busy) {
+					await in_flight;
+				}
 			};
 
 			stream.write = (s) => {
@@ -474,6 +513,7 @@
 			};
 
 			setTimeout(flush, 0);			// So the file gets created / truncated even if nothing is written.
+			all_streams.add(stream);
 			return stream;
 		},
 
@@ -517,9 +557,9 @@
 		refresh_known_file: (filepath) => {
 			filepath = path.normalize(filepath);
 			return fs_queue.then(() => read_file(filepath)).then((buf) => {
-				known_files.set(filepath, buf.toString());
-			}, () => {
-				known_files.set(filepath, null);
+				known_files.set(filepath, {text: buf.toString()});
+			}, (err) => {
+				known_files.set(filepath, err.code === "ENOENT" ? {missing: true} : {error: err.message});
 			});
 		},
 	};
@@ -542,9 +582,22 @@
 
 		let id = null;						// Not known until the native side replies.
 		let dead = false;
+		let stdin_broken = false;
 		let kill_wanted = false;
 		let pending = [];
 		let busy = false;
+
+		// If something goes wrong with sending to the engine, the caller's write() has long since
+		// returned. So, as Node does, we emit an "error" event on stdin, and all later writes throw.
+
+		let stdin_failed = (err) => {
+			if (dead || stdin_broken) {
+				return;
+			}
+			stdin_broken = true;
+			pending = [];
+			exe.stdin.emit("error", new Error(`write EPIPE (${describe(err)})`));
+		};
 
 		let leftover = {stdout: "", stderr: ""};
 
@@ -560,13 +613,13 @@
 		};
 
 		let flush = () => {
-			if (busy || dead || id === null || pending.length === 0) {
+			if (busy || dead || stdin_broken || id === null || pending.length === 0) {
 				return;
 			}
 			busy = true;
 			let data = pending.join("");
 			pending = [];
-			in_flight = invoke("engine_write", {id: id, data: data}).catch(() => {}).then(() => {
+			in_flight = invoke("engine_write", {id: id, data: data}).catch(stdin_failed).then(() => {
 				busy = false;
 				flush();
 			});
@@ -581,7 +634,7 @@
 		};
 
 		exe.stdin.write = (s) => {
-			if (dead) {
+			if (dead || stdin_broken) {
 				throw new Error("write EPIPE");					// engine.send() catches this.
 			}
 			pending.push(s);
@@ -601,6 +654,8 @@
 		channel.onmessage = (msg) => {
 			if (msg.type === "stdout" || msg.type === "stderr") {
 				feed(msg.type, msg.data);
+			} else if (msg.type === "stdinerror") {
+				stdin_failed(msg.message);
 			} else if (msg.type === "exit") {
 				for (let which of ["stdout", "stderr"]) {
 					if (leftover[which] !== "") {
@@ -622,6 +677,7 @@
 			on_event: channel,
 		}).then((n) => {
 			id = n;
+			exe.emit("spawn");						// As in Node: the process has definitely started.
 			if (kill_wanted) {
 				exe.kill();
 			} else {
@@ -723,19 +779,44 @@
 
 	let the_window = null;
 
+	// Before quitting:
+	//
+	//		- Writes that matter (saved games, config) must finish, however long that takes. The
+	//		  Electron version got this for free, as its writes were synchronous.
+	//		- Engine messages (i.e. "quit") and logging get a short while to go through, at most.
+
 	function flush_everything() {
 
-		// Before quitting, let any pending file writes and engine messages (e.g. "quit") go through.
-		// But don't wait forever.
-
-		let things = [fs_queue];
+		let best_effort = [];
 		for (let exe of all_children) {
-			things.push(exe.drained());
+			best_effort.push(exe.drained());
 		}
-		return Promise.race([
-			Promise.all(things).then(() => fs_queue).catch(() => {}),
-			new Promise(resolve => setTimeout(resolve, 1500)),
+		for (let stream of all_streams) {
+			best_effort.push(stream.drained());
+		}
+
+		return Promise.all([
+			fs_idle(),
+			Promise.race([
+				Promise.all(best_effort).catch(() => {}),
+				new Promise(resolve => setTimeout(resolve, 1500)),
+			]),
 		]);
+	}
+
+	// Once the user has asked to close, the native side will quit all by itself if it thinks we have
+	// hung. So while we're legitimately busy writing things, we keep telling it so.
+
+	let closing_heartbeat = null;
+
+	function start_closing_heartbeat() {
+		if (closing_heartbeat === null) {
+			closing_heartbeat = setInterval(() => {
+				if (fs_pending > 0) {
+					invoke("app_still_closing").catch(() => {});
+				}
+			}, 500);
+		}
 	}
 
 	class BrowserWindow extends Emitter {
@@ -846,6 +927,7 @@
 			if (this.destroyed) {
 				return;
 			}
+			start_closing_heartbeat();
 			let event = {
 				defaultPrevented: false,
 				preventDefault: function() {

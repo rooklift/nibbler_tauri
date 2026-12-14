@@ -67,6 +67,11 @@ Everything is marked with a comment containing `Tauri:`. In summary:
 	* In `95_hub.js`, the methods that checked whether a file exists or how big it is before using it are now `async`: `engine_start`, `switch_engine`, `restart_engine`, `reload_engineconfig`, `open`, `load_polyglot_book`, `load_pgn_book`, `change_piece_set`, `change_background`, `run_script`.
 	* `FileExceedsGigabyte()` in `20_utils.js` is async, and there's a new `FileExists()`.
 	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs.
+* Anything that waits can be overtaken, or can fail later than it used to. So, in `95_hub.js` and `90_engine.js`:
+	* The methods that load a PGN, a book, a piece set or a board background take a request id at the start (`new_request()`), and give up if a newer request of the same sort has begun by the time their file arrives (`request_is_stale()`). Unloading the book, or loading a PGN from the clipboard, counts as a newer request.
+	* `engine_start` waits to hear that the new engine process really started (`wait_for_spawn()`) before shutting down the old engine, and keeps the old one if it didn't.
+	* `run_script` won't send a script to an engine other than the one that was running when the script was chosen.
+	* A failed write to the engine arrives as an `error` event on its stdin, and is reported like a failed `send()`.
 * `nibbler.html` loads the shim, the modules and `main.js` with script tags, and turns off spellcheck for the FEN box. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
 * `nibbler.css` has `-webkit-user-select` alongside `user-select`, which WebKit needs.
 * `99_start.js` also shows the "uncaught exception" alert for unhandled promise rejections, since that's what an exception in an async method is.
@@ -88,6 +93,8 @@ The first commit in this repo is the upstream source, unmodified, so `git diff e
 
 * **Keyboard shortcuts** on Windows and Linux are handled by the shim rather than by the menu system, because native menus don't reliably see keypresses that happen inside a webview. The effect should be the same, including that keys do their normal job when you're typing in the FEN box. On Linux the shortcut is shown in brackets after the menu item's name. On the Mac, shortcuts are native, except for the arrow keys, Home and End, which are handled by the shim for the sake of the FEN box.
 * **Engines are killed when Nibbler exits**, if they haven't gone within a second or so of being sent `quit`.
+* **Quitting waits for files to be written.** A PGN or config save that's still in progress when you quit is allowed to finish (up to a limit of a minute, in case of a dead network drive), rather than being cut off.
+* **A failed engine launch leaves the previous engine running**, where Electron Nibbler would be left with no working engine.
 * **"Disable hardware acceleration"** works on Windows and Linux, but can't be done on the Mac.
 * **"Use unique logfile each time"** always uses the suffix `a`, since it can't check synchronously which names are taken. Two logs started in the same second would collide.
 * **"Fire GC"** and the periodic forced garbage collection don't exist (there's no API for it in a webview), and "Log RAM state to console" has little or nothing to report.
@@ -96,6 +103,10 @@ The first commit in this repo is the upstream source, unmodified, so `git diff e
 * On Mac and Linux the browser engine is WebKit, not Chromium. Everything that was tested rendered correctly, but Nibbler was only ever written with Chromium in mind, so small rendering differences are possible.
 
 ## Testing
+
+`npm test` runs the suite in `tests/`. It loads the real `nibbler.html` and all of Nibbler's JS into [jsdom](https://github.com/jsdom/jsdom), with a fake native side (`tests/fake_backend.js`) that includes a fake UCI engine and an in-memory filesystem. The fake can be told to hold up or fail any native call, which is the point: most of the ways a port like this goes wrong involve a file or process operation that finishes later than Electron's did, or in a different order, or not at all. `tests/harness.js` can pretend to be Windows, Mac or Linux. Neither the Rust code nor a real webview is involved, so the tests need only Node.
+
+`cargo test` (in `src-tauri`) runs a few unit tests of the native side.
 
 Debug builds have two aids. The JS console is mirrored to the terminal. And if the environment variable `NIBBLER_TEST_SCRIPT` names a JS file, it is run in the page once Nibbler has started; inside it, `nibbler_debug.menu_click("Analysis", "Go")` and the like will "click" menu items.
 
