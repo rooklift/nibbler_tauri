@@ -12,6 +12,7 @@ body {
 	padding: 0;
 	pointer-events: none;		/* These must be overriden for things that need pointer / select */
 	user-select: none;			/* These must be overriden for things that need pointer / select */
+	-webkit-user-select: none;	/* Tauri: WebKit (i.e. Mac and Linux webviews) only knows the prefixed version */
 }
 
 ::-webkit-scrollbar {
@@ -127,6 +128,7 @@ input[type=text]:focus {
 	font-size: 100%;
 	pointer-events: auto;
 	user-select: auto;
+	-webkit-user-select: text;
 }
 
 #movelist {

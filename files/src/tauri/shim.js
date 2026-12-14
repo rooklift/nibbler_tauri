@@ -852,6 +852,7 @@
 	// tells us its id and we call the click handler from the template.
 
 	let menu_items_by_id = new Map();
+	let the_menu = null;
 	let menu_is_live = false;
 	let menu_items_changed_early = new Set();
 	let resolve_menu_is_set;
@@ -954,6 +955,7 @@
 		}
 
 		static setApplicationMenu(menu) {
+			the_menu = menu;
 			invoke("menu_set", {template: menu.items.map(item => item.description())}).then(() => {
 				menu_is_live = true;
 				register_accelerators(menu);
@@ -1234,6 +1236,29 @@
 			getPathForFile: (file) => file.path,
 		},
 	};
+
+	// In debug builds the native side can run a test script once Nibbler has started, and such a
+	// script can use this to "click" a menu item, given its labels, e.g. ("Analysis", "Go")
+
+	if (startup.debug) {
+		window.nibbler_debug = {
+			menu_item: (...labels) => {
+				let items = the_menu ? the_menu.items : [];
+				let item = null;
+				for (let label of labels) {
+					item = items.find(o => o.label === label);
+					if (!item) {
+						throw new Error(`No such menu item: ${labels.join(" > ")}`);
+					}
+					items = item.submenu ? item.submenu.items : [];
+				}
+				return item;
+			},
+			menu_click: (...labels) => {
+				window.nibbler_debug.menu_item(...labels).activate();
+			},
+		};
+	}
 
 	ipcMain.once("renderer_ready", () => {
 		invoke("dev_run_test_script").catch(() => {});				// Does nothing in release builds.
