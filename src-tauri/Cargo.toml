@@ -18,6 +18,10 @@ tauri-plugin-clipboard-manager = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Only so we can ask the menu bar how tall it is. Tauri already depends on this.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
 [features]
 # Enabled automatically by "tauri build"; needed for a plain "cargo build --release" to embed the frontend.
 custom-protocol = ["tauri/custom-protocol"]

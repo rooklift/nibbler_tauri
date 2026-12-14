@@ -34,9 +34,9 @@
 	const is_windows = startup.platform === "win32";
 	const is_mac = startup.platform === "darwin";
 
-	// On the Mac we let the OS handle the menu's keyboard shortcuts, as is normal there. Elsewhere,
-	// the native menus don't reliably see keypresses that happen inside a webview, so we watch for
-	// the shortcuts ourselves. (See the Menu section.)
+	// On the Mac we mostly let the OS handle the menu's keyboard shortcuts, as is normal there.
+	// Elsewhere, native menus don't reliably see keypresses that happen inside a webview, so we watch
+	// for the shortcuts ourselves. (See the Menu section.)
 
 	const native_accelerators = is_mac;
 
@@ -288,8 +288,18 @@
 	// --------------------------------------------------------------------------------------------
 	// fs
 
-	const known_files = new Map(Object.entries(startup.files));		// path --> contents (string), or null if nonexistent
-	const known_dirs = new Map(Object.entries(startup.dirs));		// path --> array of names, or null if nonexistent
+	// The native side tells us about some things in the user data folder, by name. We store them by
+	// full path, constructed the same way that Nibbler's modules will construct it...
+
+	const known_files = new Map();									// path --> contents (string), or null if nonexistent
+	const known_dirs = new Map();									// path --> array of names, or null if nonexistent
+
+	for (let [name, contents] of Object.entries(startup.files)) {
+		known_files.set(path.join(startup.user_data_path, name), contents);
+	}
+	for (let [name, names] of Object.entries(startup.dirs)) {
+		known_dirs.set(path.join(startup.user_data_path, name), names);
+	}
 
 	// Everything that changes the filesystem goes through a single queue, so things happen in order...
 
@@ -336,6 +346,7 @@
 		// Sync functions. Reading only works on the files known at startup...
 
 		existsSync: (filepath) => {
+			filepath = path.normalize(filepath);
 			if (known_files.has(filepath)) {
 				return known_files.get(filepath) !== null;
 			}
@@ -347,6 +358,7 @@
 		},
 
 		readFileSync: (filepath, encoding) => {
+			filepath = path.normalize(filepath);
 			if (!known_files.has(filepath)) {
 				throw not_available_sync("fs.readFileSync", filepath);
 			}
@@ -358,6 +370,7 @@
 		},
 
 		readdirSync: (dirpath) => {
+			dirpath = path.normalize(dirpath);
 			if (!known_dirs.has(dirpath)) {
 				throw not_available_sync("fs.readdirSync", dirpath);
 			}
@@ -377,6 +390,7 @@
 		// (like the original) we only log it.
 
 		writeFileSync: (filepath, data) => {
+			filepath = path.normalize(filepath);
 			let is_own_file = known_files.has(filepath);
 			if (is_own_file) {
 				known_files.set(filepath, typeof data === "string" ? data : utf8_decoder.decode(data));
@@ -390,6 +404,7 @@
 		},
 
 		mkdirSync: (dirpath) => {
+			dirpath = path.normalize(dirpath);
 			if (known_dirs.has(dirpath)) {
 				known_dirs.set(dirpath, known_dirs.get(dirpath) || []);
 			}
@@ -492,6 +507,7 @@
 		// see its current contents. Only needed for "Reload engines.json".
 
 		refresh_known_file: (filepath) => {
+			filepath = path.normalize(filepath);
 			return fs_queue.then(() => read_file(filepath)).then((buf) => {
 				known_files.set(filepath, buf.toString());
 			}, () => {
@@ -542,13 +558,19 @@
 			busy = true;
 			let data = pending.join("");
 			pending = [];
-			exe.flushed = invoke("engine_write", {id: id, data: data}).catch(() => {}).then(() => {
+			in_flight = invoke("engine_write", {id: id, data: data}).catch(() => {}).then(() => {
 				busy = false;
 				flush();
 			});
 		};
 
-		exe.flushed = Promise.resolve();
+		let in_flight = Promise.resolve();
+
+		exe.drained = async () => {					// Not part of Node. Resolves when everything written so far has been passed on.
+			while (busy && !dead) {
+				await in_flight;
+			}
+		};
 
 		exe.stdin.write = (s) => {
 			if (dead) {
@@ -700,7 +722,7 @@
 
 		let things = [fs_queue];
 		for (let exe of all_children) {
-			things.push(exe.flushed);
+			things.push(exe.drained());
 		}
 		return Promise.race([
 			Promise.all(things).then(() => fs_queue).catch(() => {}),
@@ -769,15 +791,22 @@
 				this.emit("ready-to-show");
 
 				// Electron Nibbler is created with useContentSize, i.e. the size in the config is the
-				// size of the page, not counting the menu bar. Whether the native side's idea of the
-				// size includes the menu bar varies by platform, so check, and fix if needed.
+				// size of the page, not counting the menu bar. The native side is supposed to have
+				// allowed for that, but as a last resort, check, and fix if needed. We can only tell
+				// once the page has actually been laid out at its new size, which we recognise by
+				// the width being right.
 
 				if (typeof width === "number" && typeof height === "number") {
-					await new Promise(resolve => setTimeout(resolve, 150));
-					let dw = width - Math.round(window.innerWidth * zoom);
-					let dh = height - Math.round(window.innerHeight * zoom);
-					if ((dw !== 0 || dh !== 0) && Math.abs(dw) < 200 && Math.abs(dh) < 200) {
-						invoke("window_adjust_size", {dw: dw, dh: dh}).catch(console.log);
+					for (let n = 0; n < 40; n++) {
+						await new Promise(resolve => setTimeout(resolve, 50));
+						if (Math.abs(width - Math.round(window.innerWidth * zoom)) > 1) {
+							continue;
+						}
+						let dh = height - Math.round(window.innerHeight * zoom);
+						if (Math.abs(dh) > 1 && Math.abs(dh) < 200) {
+							invoke("window_adjust_size", {dw: 0, dh: dh}).catch(console.log);
+						}
+						break;
 					}
 				}
 			};
@@ -931,7 +960,7 @@
 			};
 
 			if (this.accelerator && !native_role) {
-				if (native_accelerators) {
+				if (accelerator_is_native(this.accelerator)) {
 					ret.accelerator = this.accelerator;
 				} else if (is_windows) {
 					ret.label += "\t" + accelerator_for_display(this.accelerator);	// Windows right-aligns whatever is after the tab.
@@ -1037,6 +1066,16 @@
 		return canonical_combo(mods, key.trim() || key);
 	}
 
+	// Even on the Mac, we handle these ourselves, because the OS would act on them before the webview
+	// ever saw them, making it impossible to move around in the FEN box with the keyboard. (Whereas
+	// shortcuts involving Cmd are offered to the webview first.)
+
+	const never_native = ["Up", "Down", "Left", "Right", "Home", "End"];
+
+	function accelerator_is_native(accelerator) {
+		return native_accelerators && !never_native.includes(canonical_accelerator(accelerator));
+	}
+
 	function accelerator_for_display(accelerator) {
 		return canonical_accelerator(accelerator).replace("Meta+", is_mac ? "Cmd+" : "Super+");
 	}
@@ -1099,32 +1138,30 @@
 		].includes(combo.replace("Meta+", "Ctrl+"));
 	}
 
-	let accelerator_table = new Map();						// canonical combo --> MenuItem
+	let accelerator_table = new Map();						// canonical combo --> MenuItem, for the shortcuts we handle ourselves
 
 	function register_accelerators(menu) {
 		for (let item of menu.items) {
 			if (item.submenu) {
 				register_accelerators(item.submenu);
-			} else if (item.accelerator && !["cut", "copy", "paste"].includes(item.role)) {
+			} else if (item.accelerator && !["cut", "copy", "paste"].includes(item.role) && !accelerator_is_native(item.accelerator)) {
 				accelerator_table.set(canonical_accelerator(item.accelerator), item);
 			}
 		}
 	}
 
-	if (!native_accelerators) {
-		window.addEventListener("keydown", (event) => {
-			let combo = canonical_keyboard_event(event);
-			if (!combo) {
-				return;
-			}
-			let item = accelerator_table.get(combo);
-			if (!item || text_box_wants(event, combo)) {
-				return;
-			}
-			event.preventDefault();
-			item.activate();
-		}, true);
-	}
+	window.addEventListener("keydown", (event) => {
+		let combo = canonical_keyboard_event(event);
+		if (!combo) {
+			return;
+		}
+		let item = accelerator_table.get(combo);
+		if (!item || text_box_wants(event, combo)) {
+			return;
+		}
+		event.preventDefault();
+		item.activate();
+	}, true);
 
 	// --------------------------------------------------------------------------------------------
 	// Electron: everything else.

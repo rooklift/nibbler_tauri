@@ -191,10 +191,29 @@ fn engine_kill(state: State<AppState>, id: u32) {
 	}
 }
 
+// At exit. By now the JS will normally have sent "quit" to the engine, so it gets a moment to leave
+// of its own accord (having its stdin closed is a further hint) before we insist.
+
 fn kill_all_engines(app: &AppHandle) {
+
 	let state = app.state::<AppState>();
-	for (_, engine) in state.engines.lock().unwrap().drain() {
-		let _ = engine.child.lock().unwrap().kill();
+	let engines: Vec<Engine> = state.engines.lock().unwrap().drain().map(|(_, engine)| engine).collect();
+
+	if engines.is_empty() {
+		return;
+	}
+
+	let children: Vec<Arc<Mutex<Child>>> = engines.into_iter().map(|engine| engine.child).collect();		// Drops the stdin senders.
+
+	for _ in 0..16 {
+		if children.iter().all(|child| !matches!(child.lock().unwrap().try_wait(), Ok(None))) {
+			return;
+		}
+		std::thread::sleep(Duration::from_millis(50));
+	}
+
+	for child in children {
+		let _ = child.lock().unwrap().kill();
 	}
 }
 
@@ -455,9 +474,33 @@ fn show_item_in_folder(app: AppHandle, path: String) -> Result<(), String> {
 // ------------------------------------------------------------------------------------------------
 // Window
 
+// Electron Nibbler is created with "useContentSize", i.e. the size saved in the config is the size
+// of the page, not counting the menu bar. On Windows a window's "inner" size doesn't count the menu
+// bar either, and on the Mac the menu isn't in the window at all. But on Linux the menu bar is just
+// a widget at the top of the window, so we have to allow for it.
+
+#[cfg(target_os = "linux")]
+fn menu_bar_height(window: &WebviewWindow) -> f64 {
+	use gtk::prelude::*;
+	let mut height = 0;
+	if let Ok(vbox) = window.default_vbox() {
+		for child in vbox.children() {
+			if child.is::<gtk::MenuBar>() {
+				height += child.preferred_height().1;
+			}
+		}
+	}
+	height as f64
+}
+
+#[cfg(not(target_os = "linux"))]
+fn menu_bar_height(_window: &WebviewWindow) -> f64 {
+	0.0
+}
+
 #[tauri::command(rename_all = "snake_case")]
 fn window_set_content_size(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
-	window.set_size(LogicalSize::new(width, height)).map_err(err_string)
+	window.set_size(LogicalSize::new(width, height + menu_bar_height(&window))).map_err(err_string)
 }
 
 // Change the window size by some delta. The shim uses this to correct for things like a menu bar
@@ -496,7 +539,8 @@ fn window_toggle_devtools(window: WebviewWindow) {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn app_exit(app: AppHandle) {
+fn app_exit(app: AppHandle, window: WebviewWindow) {
+	let _ = window.hide();					// So the user isn't kept waiting if the engine is slow to quit.
 	kill_all_engines(&app);
 	app.exit(0);
 }
@@ -563,22 +607,22 @@ fn startup_script(app: &AppHandle, user_data: &Path, hw_accel_disabled: bool) ->
 	let mut files = serde_json::Map::new();
 
 	for name in ["config.json", "engines.json"] {
-		let path = user_data.join(name);
-		let contents = match fs::read(&path) {
+		let contents = match fs::read(user_data.join(name)) {
 			Ok(bytes) => serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()),
 			Err(_) => serde_json::Value::Null,
 		};
-		files.insert(path.to_string_lossy().into_owned(), contents);
+		files.insert(name.to_string(), contents);
 	}
 
 	let mut dirs = serde_json::Map::new();
 
-	let scripts_path = user_data.join("scripts");
-	let scripts = match fs_readdir(scripts_path.to_string_lossy().into_owned()) {
-		Ok(names) => serde_json::json!(names),
-		Err(_) => serde_json::Value::Null,
-	};
-	dirs.insert(scripts_path.to_string_lossy().into_owned(), scripts);
+	for name in ["scripts"] {
+		let names = match fs_readdir(user_data.join(name).to_string_lossy().into_owned()) {
+			Ok(names) => serde_json::json!(names),
+			Err(_) => serde_json::Value::Null,
+		};
+		dirs.insert(name.to_string(), names);
+	}
 
 	let scale_factor = match app.primary_monitor() {
 		Ok(Some(monitor)) => monitor.scale_factor(),
@@ -654,7 +698,10 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
 		builder = builder.browser_accelerator_keys(false);
 
 		// Setting additional args replaces the defaults that Tauri would otherwise use, so repeat them.
+		// The rest are so that Nibbler keeps working at full speed when minimised or covered, which is
+		// what Electron Nibbler gets from "backgroundThrottling: false".
 		let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+		args.push_str(" --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
 		if hw_accel_disabled {
 			args.push_str(" --disable-gpu");
 		}

@@ -1,1 +1,97 @@
-.
+# Nibbler (Tauri)
+
+This is [Nibbler](https://github.com/rooklift/nibbler), the real-time analysis GUI for [Leela Chess Zero](https://lczero.org/) (and other UCI engines), running on [Tauri](https://tauri.app/) instead of Electron.
+
+Electron ships a whole copy of Chromium and Node with every app. Tauri uses the webview the operating system already has (WebView2 on Windows, WKWebView on the Mac, WebKitGTK on Linux) plus a small native program. The Linux release binary, with the entire GUI embedded in it, is **5.8 MB**.
+
+It is the same Nibbler: the chess and GUI code in `files/src` is the Electron version's code (2.5.9, upstream commit `772a023`) with a small number of marked changes. It uses the same `config.json`, `engines.json` and `scripts` folder, in the same place, so it can be used alongside or instead of the Electron version.
+
+## Status
+
+| | |
+|---|---|
+| Linux | Built and tested (Ubuntu 24.04, WebKitGTK 2.52): engine analysis, PGN / FEN loading, saving, clipboard, menus and their check marks, keyboard shortcuts, dialogs, logging, scripts, custom pieces and boards, window size, HiDPI, quitting. |
+| Windows | Compiles; **not yet run by anyone**. WebView2 is Chromium, as Electron is, so the JS side should behave as it always did. |
+| Mac | Builds in CI; **not yet run by anyone**. |
+
+Things that could not be tested at all so far: the online API lookups (ChessDB / Lichess), and dragging a file onto the window.
+
+## Building
+
+You need [Rust](https://rustup.rs/), [Node](https://nodejs.org/) (only for Tauri's build tool), and the [system libraries Tauri wants](https://tauri.app/start/prerequisites/) - on Windows that's just the MSVC build tools, since WebView2 comes with Windows 10 / 11.
+
+```bash
+npm install
+```
+
+```bash
+npm run tauri build
+```
+
+The results are in `src-tauri/target/release`: the bare executable (`nibbler` or `nibbler.exe`, which is all you need to run it) and, in the `bundle` folder, installers / packages for the platform you built on.
+
+To run from source while working on it:
+
+```bash
+npm run tauri dev
+```
+
+There is no JS build step and there are no JS dependencies; `files/src` is served as-is.
+
+The GitHub workflow in `.github/workflows/build.yml` builds for all three platforms and attaches the results to the workflow run.
+
+## How it works
+
+Nibbler's code expects Node (`require`, `fs`, `path`, `child_process`...) and Electron (`ipcRenderer`, `ipcMain`, `Menu`, `dialog`...). A webview has neither. Rather than rewrite Nibbler, this port supplies lookalikes of just the parts Nibbler uses:
+
+* `files/src/tauri/shim.js` is loaded before everything else. It defines `require()` and the fake Node / Electron modules. When they need something a webview can't do, they call the native side.
+* `src-tauri/src/main.rs` is the native side: it runs the engine process and pipes its stdin / stdout, reads and writes files, builds the native menu, shows dialogs, and manages the window. It knows nothing about chess.
+* Electron Nibbler has two processes, main (`main.js`) and renderer. Here both run in the one webview: `main.js` and each file in `modules/` is wrapped in a function so it keeps its own scope, as it would have in Node. "IPC" between the two is a deferred function call.
+* The menu is still defined by the big template in `main.js`. The shim sends a description of it to the native side, which builds a real native menu, and reports clicks back by id.
+
+### Changes to Nibbler's own code
+
+Everything is marked with a comment containing `Tauri:`. In summary:
+
+* Each file in `modules/`, and `main.js`, gained a wrapper line at the top and bottom.
+* A webview can't do synchronous file access or synchronous dialogs, so:
+	* `main.js` awaits its open / save dialogs (11 places).
+	* In `95_hub.js`, the methods that checked whether a file exists or how big it is before using it are now `async`: `engine_start`, `switch_engine`, `restart_engine`, `reload_engineconfig`, `open`, `load_polyglot_book`, `load_pgn_book`, `change_piece_set`, `change_background`, `run_script`.
+	* `FileExceedsGigabyte()` in `20_utils.js` is async, and there's a new `FileExists()`.
+	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs.
+* `nibbler.html` loads the shim, the modules and `main.js` with script tags. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
+* `nibbler.css` has `-webkit-user-select` alongside `user-select`, which WebKit needs.
+* The About box says Tauri.
+
+The async changes are written with Node's real `fs.promises` API and Electron's real promise-returning dialogs, so they aren't Tauri-specific as such.
+
+The Electron-only files (`package.json`, the `scripts` folder with the Electron builder and installers) were removed.
+
+### Keeping up with upstream
+
+The first commit in this repo is the upstream source, unmodified, so `git diff ede0bd1 -- files/src` shows exactly what was changed. Upstream changes to the renderer can generally be copied straight over. Things to watch for in new upstream code:
+
+* A new use of a Node or Electron API that the shim doesn't have yet. It needs adding to the shim (and possibly a new command in `main.rs`).
+* New synchronous file access (`fs.existsSync`, `fs.readFileSync`, `fs.statSync`...) on anything other than the config files. The shim logs a message or throws, naming the function; the fix is to use `fs.promises`.
+* A new module in `modules/` needs the wrapper lines, and a script tag in `nibbler.html`.
+
+## Differences from the Electron version
+
+* **Keyboard shortcuts** on Windows and Linux are handled by the shim rather than by the menu system, because native menus don't reliably see keypresses that happen inside a webview. The effect should be the same, including that keys do their normal job when you're typing in the FEN box. On Linux the shortcut is shown in brackets after the menu item's name. On the Mac, shortcuts are native, except for the arrow keys, Home and End, which are handled by the shim for the sake of the FEN box.
+* **Engines are killed when Nibbler exits**, if they haven't gone within a second or so of being sent `quit`.
+* **"Disable hardware acceleration"** works on Windows and Linux, but can't be done on the Mac.
+* **"Use unique logfile each time"** always uses the suffix `a`, since it can't check synchronously which names are taken. Two logs started in the same second would collide.
+* **"Fire GC"** and the periodic forced garbage collection don't exist (there's no API for it in a webview), and "Log RAM state to console" has little or nothing to report.
+* The **developer tools** are the webview's own (e.g. WebKit's inspector on Mac and Linux).
+* File dialogs and alerts are whatever the platform's toolkit provides, so they look a little different.
+* On Mac and Linux the browser engine is WebKit, not Chromium. Everything that was tested rendered correctly, but Nibbler was only ever written with Chromium in mind, so small rendering differences are possible.
+
+## Testing
+
+Debug builds have two aids. The JS console is mirrored to the terminal. And if the environment variable `NIBBLER_TEST_SCRIPT` names a JS file, it is run in the page once Nibbler has started; inside it, `nibbler_debug.menu_click("Analysis", "Go")` and the like will "click" menu items.
+
+## Thanks
+
+All of the credit for Nibbler itself belongs to its author and contributors - see the [original repo](https://github.com/rooklift/nibbler). The pieces are from [Lichess](https://lichess.org/). Icon design by [ciriousjoker](https://github.com/ciriousjoker) based on [this](https://www.svgrepo.com/svg/155301/chess).
+
+Licensed under the GPL v3, like Nibbler.

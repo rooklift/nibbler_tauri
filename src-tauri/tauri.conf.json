@@ -18,6 +18,12 @@
 		"targets": "all",
 		"category": "Game",
 		"shortDescription": "Leela Chess Zero (Lc0) interface",
+		"longDescription": "Nibbler is a real-time analysis GUI for Leela Chess Zero (Lc0), which also works with other UCI engines such as Stockfish.",
+		"copyright": "Rooklift",
+		"license": "GPL-3.0",
+		"macOS": {
+			"signingIdentity": "-"
+		},
 		"icon": [
 			"icons/32x32.png",
 			"icons/128x128.png",

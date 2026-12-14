@@ -2073,6 +2073,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "nibbler"
 version = "2.5.9"
 dependencies = [
+ "gtk",
  "serde",
  "serde_json",
  "tauri",
