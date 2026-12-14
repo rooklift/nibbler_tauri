@@ -77,7 +77,7 @@ jobs:
         run: |
           cd src-tauri/target
           for f in release/nibbler.exe release/nibbler release/bundle/*/*.exe release/bundle/*/*.msi release/bundle/*/*.deb release/bundle/*/*.rpm universal-apple-darwin/release/bundle/dmg/*.dmg universal-apple-darwin/release/bundle/macos/*.app/Contents/MacOS/*; do
-            if [ -f "$f" ]; then
+            if [ -f "$f" ] && [ ! -f "$f.exe" ]; then
               echo "::notice title=Size::$(basename "$f"): $(( $(wc -c < "$f") / 1024 )) KB"
             fi
           done

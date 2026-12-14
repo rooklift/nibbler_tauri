@@ -2,7 +2,12 @@
 
 This is [Nibbler](https://github.com/rooklift/nibbler), the real-time analysis GUI for [Leela Chess Zero](https://lczero.org/) (and other UCI engines), running on [Tauri](https://tauri.app/) instead of Electron.
 
-Electron ships a whole copy of Chromium and Node with every app. Tauri uses the webview the operating system already has (WebView2 on Windows, WKWebView on the Mac, WebKitGTK on Linux) plus a small native program. The Linux release binary, with the entire GUI embedded in it, is **5.8 MB**.
+Electron ships a whole copy of Chromium and Node with every app. Tauri uses the webview the operating system already has (WebView2 on Windows, WKWebView on the Mac, WebKitGTK on Linux) plus a small native program, which has the entire GUI embedded in it:
+
+| | Electron Nibbler 2.5.8 | This |
+|---|---|---|
+| Windows | 67.3 MB (zip) | 4.0 MB (`nibbler.exe`, which is all you need), or a 1.6 MB installer |
+| Linux | 70.9 MB (zip) | 5.8 MB (`nibbler`), or a 2.7 MB `.deb` / `.rpm` |
 
 It is the same Nibbler: the chess and GUI code in `files/src` is the Electron version's code (2.5.9, upstream commit `772a023`) with a small number of marked changes. It uses the same `config.json`, `engines.json` and `scripts` folder, in the same place, so it can be used alongside or instead of the Electron version.
 
@@ -11,8 +16,8 @@ It is the same Nibbler: the chess and GUI code in `files/src` is the Electron ve
 | | |
 |---|---|
 | Linux | Built and tested (Ubuntu 24.04, WebKitGTK 2.52): engine analysis, PGN / FEN loading, saving, clipboard, menus and their check marks, keyboard shortcuts, dialogs, logging, scripts, custom pieces and boards, window size, HiDPI, quitting. |
-| Windows | Compiles; **not yet run by anyone**. WebView2 is Chromium, as Electron is, so the JS side should behave as it always did. |
-| Mac | Builds in CI; **not yet run by anyone**. |
+| Windows | Builds in CI; **not yet run by anyone**. WebView2 is Chromium, as Electron is, so the JS side should behave as it always did. |
+| Mac | **Not yet run by anyone**, and at the time of writing the CI build for it hadn't been confirmed either. |
 
 Things that could not be tested at all so far: the online API lookups (ChessDB / Lichess), and dragging a file onto the window.
 
@@ -38,7 +43,9 @@ npm run tauri dev
 
 There is no JS build step and there are no JS dependencies; `files/src` is served as-is.
 
-The GitHub workflow in `.github/workflows/build.yml` builds for all three platforms and attaches the results to the workflow run.
+The GitHub workflow in `.github/workflows/build.yml` builds for all three platforms and attaches the results to the workflow run. (It doesn't make an AppImage for Linux, because an AppImage has to contain WebKitGTK itself and so comes to about 80 MB.)
+
+On Linux, if the window is blank or garbled, that's usually WebKitGTK disagreeing with the graphics driver; try running with the environment variable `WEBKIT_DISABLE_DMABUF_RENDERER=1`, or turn on "Disable hardware acceleration for GUI" in the Dev menu.
 
 ## How it works
 
