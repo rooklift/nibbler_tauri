@@ -43,6 +43,7 @@ let sprites = {
 	installed_id: 0,					// Likewise the call whose sprites are currently in use.
 	busy: false,						// True while startup() is still deciding which set to use.
 	current_board_url: null,
+	board_id: 0,						// Identifies the most recent call of board_url()
 	release_delay: 10000,
 
 	fully_loaded: function() {
@@ -78,9 +79,17 @@ let sprites = {
 
 	// For the board background: like file_url(), but also releases whatever URL this returned last
 	// time, there being only one board. Call with null when reverting to the normal board.
+	//
+	// If this gets called again before it's finished, the earlier call resolves to undefined, and its
+	// caller should do nothing: the later call is the one that says what the board looks like.
 
 	board_url: async function(filepath) {
+		let board_id = ++sprites.board_id;
 		let url = await sprites.file_url(filepath);
+		if (sprites.board_id !== board_id) {
+			sprites.release_url(url);
+			return undefined;
+		}
 		sprites.release_url(sprites.current_board_url);
 		sprites.current_board_url = url;
 		return url;
@@ -114,8 +123,12 @@ let sprites = {
 		}
 
 		sprites.busy = true;
+		let load_id = sprites.load_id;
 
 		return sprites.validate_folder(override_directory).then((ok) => {
+			if (sprites.load_id !== load_id) {			// Someone has chosen a piece set while we were checking the folder.
+				return false;							// Theirs is the newer wish.
+			}
 			return ok ? sprites.load_from(override_directory) : false;
 		}).catch((err) => {
 			console.log(err);

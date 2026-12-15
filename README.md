@@ -68,10 +68,11 @@ Everything is marked with a comment containing `Tauri:`. In summary:
 	* `FileExceedsGigabyte()` in `20_utils.js` is async, and there's a new `FileExists()`.
 	* `modules/images.js` was rewritten: custom pieces and boards are read from disk and turned into blob URLs. A custom piece set is only used once all 12 images have loaded; if one can't be read or isn't a valid image, the set in use stays. (In the Electron version, such a file in the configured set stops Nibbler from starting.)
 * Anything that waits can be overtaken, or can fail later than it used to. So, in `95_hub.js` and `90_engine.js`:
-	* The methods that load a PGN, a book, a piece set or a board background take a request id at the start (`new_request()`), and give up if a newer request of the same sort has begun by the time their file arrives (`request_is_stale()`). Unloading the book, or loading a PGN from the clipboard, counts as a newer request.
+	* The methods that load a PGN, a book or a piece set, or reload `engines.json`, take a request id at the start (`new_request()`), and give up if a newer request of the same sort has begun by the time their file arrives (`request_is_stale()`). Unloading the book, or loading a PGN from the clipboard, counts as a newer request. (Board backgrounds get the same treatment inside `images.board_url()`.)
 	* `engine_start` waits to hear that the new engine process really started (`wait_for_spawn()`) before shutting down the old engine, and keeps the old one if it didn't. It takes a request id too, so if two launches overlap, the one asked for last is the one that ends up running. It can return `null` as well as `true` / `false`, meaning "failed, but there's nothing the caller need tell the user".
 	* Starting a new game, loading a FEN, or picking a game from the PGN chooser cancels any PGN file that is still being opened (`cancel_pgn_loading()`), so it can't turn up late and replace the new game. This one goes slightly beyond the Electron version, which has the same race while a file is being read.
-	* `save_engineconfig` does nothing while a reload of `engines.json` is waiting for the file, since what's on disk is what the user wants.
+	* `save_engineconfig` does nothing while a reload of `engines.json` is waiting for the file, since what's on disk is what the user wants. And if an engine is being launched when the reload gets its file, the reload waits for that to finish before restarting the engine.
+	* There's a new `hub.echo()`, which just sends back what it was given. Before quitting, the shim uses it to find out when the renderer has acted on everything in its input queue, so that a save still sitting in that queue isn't missed.
 	* `run_script` won't send a script to an engine other than the one that was running when the script was chosen.
 	* A failed write to the engine arrives as an `error` event on its stdin, and is reported like a failed `send()`.
 * `nibbler.html` loads the shim, the modules and `main.js` with script tags, and turns off spellcheck for the FEN box. The Content-Security-Policy moved to `src-tauri/tauri.conf.json`.
@@ -85,7 +86,7 @@ The Electron-only files (`package.json`, the `scripts` folder with the Electron 
 
 ### Keeping up with upstream
 
-The first commit in this repo is the upstream source, unmodified, so `git diff ede0bd1 -- files/src` shows exactly what was changed. Upstream changes to the renderer can generally be copied straight over. Things to watch for in new upstream code:
+The first commit in this repo is the upstream source (at upstream's `772a023`), unmodified, so `git diff ede0bd1 -- files/src` shows exactly what was changed. One later upstream commit has been copied over since: `34fc909`, which handles the engine exiting unexpectedly. Upstream changes to the renderer can generally be copied straight over. Things to watch for in new upstream code:
 
 * A new use of a Node or Electron API that the shim doesn't have yet. It needs adding to the shim (and possibly a new command in `main.rs`).
 * New synchronous file access (`fs.existsSync`, `fs.readFileSync`, `fs.statSync`...) on anything other than the config files. The shim logs a message or throws, naming the function; the fix is to use `fs.promises`.
@@ -99,7 +100,7 @@ The first commit in this repo is the upstream source, unmodified, so `git diff e
 * **A failed engine launch leaves the previous engine running**, where Electron Nibbler would be left with no working engine.
 * **"Disable hardware acceleration"** works on Windows and Linux, but can't be done on the Mac.
 * **"Use unique logfile each time"** always uses the suffix `a`, since it can't check synchronously which names are taken. Two logs started in the same second would collide.
-* **"Fire GC"** and the periodic forced garbage collection don't exist (there's no API for it in a webview), and "Log RAM state to console" has little or nothing to report.
+* **"Fire GC"** and the periodic forced garbage collection don't exist (there's no API for it in a webview), and "Log RAM state to console" reports the JS heap on Windows and nothing elsewhere.
 * The **developer tools** are the webview's own (e.g. WebKit's inspector on Mac and Linux).
 * File dialogs and alerts are whatever the platform's toolkit provides, so they look a little different.
 * On Mac and Linux the browser engine is WebKit, not Chromium. Everything that was tested rendered correctly, but Nibbler was only ever written with Chromium in mind, so small rendering differences are possible.

@@ -421,6 +421,21 @@ function NewEngine(hub) {
 			alert(err);
 		});
 
+		this.exe.once("exit", (code) => {
+			if (this.have_quit) {						// We expected this.
+				return;
+			}
+			Log(`(engine exited unexpectedly, code ${code})`);
+			this.warn_send_fail = false;				// One alert about this is enough.
+			this.search_running = NoSearch;
+			this.search_desired = NoSearch;
+			this.unresolved_stop_time = null;
+			if (this.hub.engine === this) {
+				this.hub.set_behaviour("halt");
+				alert("The engine has quit unexpectedly.");
+			}
+		});
+
 		// Tauri: sending to the engine is asynchronous, so a failure can't be caught by send() - instead it
 		// arrives here. Without this, the GUI would sit there showing a search that never started.
 

@@ -14,7 +14,8 @@ function NewHub() {
 	// Various state we have to keep track of...
 
 	hub.loaders = [];									// The loaders can have shutdown() called on them to stop ASAP.
-	hub.request_ids = {pgn: 0, book: 0, pieces: 0, background: 0, engine: 0};		// Tauri: see new_request()
+	hub.request_ids = {pgn: 0, book: 0, pieces: 0, engine: 0, engineconfig: 0};		// Tauri: see new_request()
+	hub.engine_starting = Promise.resolve();			// Tauri: settles when the most recent call of engine_start() is over.
 	hub.engineconfig_reloads = 0;						// Tauri: how many calls of reload_engineconfig() are waiting for the file.
 	hub.quitting = false;								// Tauri: so things that were waiting when we quit can tell.
 	hub.book = null;									// Either a Polyglot buffer, or an array of {key, move, weight}.
@@ -1373,6 +1374,9 @@ let hub_props = {
 	},
 
 	reload_engineconfig: async function() {
+
+		let request_id = this.new_request("engineconfig");				// Tauri: if reloads overlap, the last one asked for is the one that counts.
+
 		if (fs.refresh_known_file) {
 			this.engineconfig_reloads++;								// Tauri: see save_engineconfig()
 			try {
@@ -1380,10 +1384,11 @@ let hub_props = {
 			} finally {
 				this.engineconfig_reloads--;
 			}
-			if (this.quitting) {
+			if (this.quitting || this.request_is_stale("engineconfig", request_id)) {
 				return;
 			}
 		}
+
 		[load_err2, engineconfig] = engineconfig_io.load();
 		if (load_err2) {
 			alert(load_err2);
@@ -1391,6 +1396,17 @@ let hub_props = {
 		if (!engineconfig[this.engine.filepath]) {						// Tauri: the restart is no longer instant, and meanwhile
 			engineconfig[this.engine.filepath] = engineconfig_io.newentry();		// the running engine must have an entry.
 		}
+
+		// Tauri: if an engine is being launched right now - the user having picked one while we were waiting
+		// for the file - then restarting at once would restart the old engine, and that launch would be
+		// abandoned as out of date. So let it finish; then it's the one that gets restarted.
+
+		await this.engine_starting;
+
+		if (this.quitting || this.request_is_stale("engineconfig", request_id)) {
+			return;
+		}
+
 		this.restart_engine();
 	},
 
@@ -1428,7 +1444,13 @@ let hub_props = {
 	// another is still being launched. The most recent call is the one that counts: an older call
 	// gives up when it notices, shutting down its engine if it had got as far as launching one.
 
-	engine_start: async function(filepath, blue_fail) {
+	engine_start: function(filepath, blue_fail) {
+		let ret = this.__engine_start(filepath, blue_fail);
+		this.engine_starting = ret.catch(() => {});
+		return ret;
+	},
+
+	__engine_start: async function(filepath, blue_fail) {
 
 		let request_id = this.new_request("engine");
 
@@ -2460,9 +2482,8 @@ let hub_props = {
 	},
 
 	change_background: async function(file, config_save = true) {
-		let request_id = this.new_request("background");
 		let url = await images.board_url(file);					// Tauri: a webview can't just use the file path. This is null if there's no file or it can't be read.
-		if (this.request_is_stale("background", request_id)) {
+		if (url === undefined) {								// Tauri: a newer call has overtaken this one.
 			return;
 		}
 		if (url) {
@@ -2548,6 +2569,10 @@ let hub_props = {
 
 	// ---------------------------------------------------------------------------------------------------------------------
 	// Misc...
+
+	echo: function(token) {							// Tauri: lets main find out when we've acted on everything it has sent us.
+		ipcRenderer.send("echo", token);
+	},
 
 	quit: function() {
 		this.quitting = true;						// Tauri: nothing that's still waiting for a file or a process should act once we're here.

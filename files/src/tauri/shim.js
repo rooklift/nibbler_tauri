@@ -366,6 +366,10 @@
 
 	// Anything that looks at a file must first wait for any write to that same file which is still in
 	// the queue - or, having just saved a game, one could open it and get what the file used to hold.
+	//
+	// And if that write fails, so must the read: the caller wanted what was being written, not what
+	// the file held before. (Imagine saving a game over an older one, reopening the file at once, and
+	// the save failing - the older game would replace the only copy of the newer one.)
 
 	const last_write_to = new Map();			// path --> promise, for paths with writes outstanding.
 
@@ -382,10 +386,13 @@
 			}
 		});
 		let key = path.normalize(filepath);
-		let settled = writing.catch(() => {});
-		last_write_to.set(key, settled);
-		settled.then(() => {
-			if (last_write_to.get(key) === settled) {
+		let outcome = writing.then(() => {}, (err) => {
+			throw fs_error(`Not read, because writing to the file had just failed: ${fs_error(err, filepath).message}`, filepath);
+		});
+		outcome.catch(() => {});				// It's only a problem for someone who waits on it.
+		last_write_to.set(key, outcome);
+		outcome.catch(() => {}).then(() => {
+			if (last_write_to.get(key) === outcome) {
 				last_write_to.delete(key);
 			}
 		});
@@ -419,6 +426,8 @@
 	}
 
 	const all_streams = new Set();
+	const refresh_ids = new Map();				// See fs.refresh_known_file()
+	const refreshes_applied = new Map();
 
 	const fs = {
 
@@ -584,12 +593,33 @@
 		// Not part of Node: re-read one of the startup files from disk, so that the sync functions
 		// see its current contents. Only needed for "Reload engines.json".
 
+		// The promise is of true - or of false, if a later call for the same file had already been
+		// answered by the time this one was (reads needn't finish in the order they began), in which
+		// case this one changed nothing.
+
 		refresh_known_file: (filepath) => {
 			filepath = path.normalize(filepath);
+			let id = (refresh_ids.get(filepath) || 0) + 1;
+			refresh_ids.set(filepath, id);
+			let is_newest_so_far = () => {
+				if ((refreshes_applied.get(filepath) || 0) > id) {
+					return false;
+				}
+				refreshes_applied.set(filepath, id);
+				return true;
+			};
 			return read_file(filepath).then((buf) => {
+				if (!is_newest_so_far()) {
+					return false;
+				}
 				known_files.set(filepath, {text: buf.toString()});
+				return true;
 			}, (err) => {
+				if (!is_newest_so_far()) {
+					return false;
+				}
 				known_files.set(filepath, err.code === "ENOENT" ? {missing: true} : {error: err.message});
+				return true;
 			});
 		},
 	};
@@ -760,12 +790,16 @@
 			electron: "99.0.0",					// Makes alert_main.js use the modern (promise-based) dialog API.
 			tauri: startup.tauri_version,
 		},
+		// Chromium-based webviews have performance.memory; others have nothing to report. The names are
+		// Node's where it has one, and in any case short: the renderer pads them to 12 characters, and
+		// throws if one is longer.
+
 		memoryUsage: () => {
 			let ret = {};
-			if (performance.memory) {			// Non-standard, so might not exist.
-				for (let key of ["jsHeapSizeLimit", "totalJSHeapSize", "usedJSHeapSize"]) {
-					ret[key] = performance.memory[key];
-				}
+			if (performance.memory) {
+				ret.heapTotal = performance.memory.totalJSHeapSize;
+				ret.heapUsed = performance.memory.usedJSHeapSize;
+				ret.heapLimit = performance.memory.jsHeapSizeLimit;
 			}
 			return ret;
 		},
@@ -857,6 +891,29 @@
 		clearInterval(closing_heartbeat);
 		closing_heartbeat = null;
 		closing_announced.then(() => invoke("app_close_cancelled")).catch(() => {});
+	}
+
+	// The renderer doesn't act on a "call" message at once; it queues it, and examines the queue every
+	// few milliseconds. This returns a promise which resolves when the renderer has acted on every
+	// call sent to it so far, by sending one more ("echo", see 95_hub.js) and awaiting the reply.
+	//
+	// If the renderer isn't in a state to reply, we'll wait forever, which is for the native side's
+	// watchdog to deal with.
+
+	let echo_count = 0;
+
+	function renderer_caught_up(win) {
+		return new Promise((resolve) => {
+			let token = ++echo_count;
+			let listener = (event, reply) => {
+				if (reply === token) {
+					ipcMain.removeListener("echo", listener);
+					resolve();
+				}
+			};
+			ipcMain.on("echo", listener);
+			win.webContents.send("call", {fn: "echo", args: [token]});
+		});
 	}
 
 	class BrowserWindow extends Emitter {
@@ -973,6 +1030,9 @@
 		// they would be: its writes are synchronous, so a save has either worked or shown its error
 		// before the user can do anything else. If a game has failed to save, and the user hasn't seen
 		// the message about it yet, the close is called off. They can try again.
+		//
+		// "Under way" includes a save that main.js has told the renderer to do, but which the renderer
+		// hasn't got round to: see renderer_caught_up().
 
 		close() {
 
@@ -988,7 +1048,9 @@
 			this.close_is_waiting = true;
 			announce_closing();
 
-			fs_idle().then(() => {
+			renderer_caught_up(this).then(() => {
+				return fs_idle();
+			}).then(() => {
 				return new Promise(resolve => setTimeout(resolve, 0));		// So that whoever asked for a write has heard how it went.
 			}).then(() => {
 				this.close_is_waiting = false;

@@ -750,3 +750,235 @@ for (let [problem, sabotage] of [
 		});
 	});
 }
+
+// ------------------------------------------------------------------------------------------------
+// Third round.
+
+test("if a save fails, reopening that file straight away doesn't replace the game that failed to save", async () => {
+
+	await with_app({config: {save_enabled: true}}, async (app) => {
+
+		app.backend.files.set("/games/saved.pgn", "1. e4 *\n");
+		let is_game = a => a.path === "/games/saved.pgn";
+		let hold = app.backend.hold("fs_write_text", is_game);
+		app.backend.fail("fs_write_text", "There is not enough space on the disk. (os error 112)", is_game);
+
+		app.hub.move("d2d4");
+		app.hub.save("/games/saved.pgn");
+		let opening = app.hub.open("/games/saved.pgn");
+
+		await sleep(100);
+		hold.release();														// Whereupon the write fails.
+		await opening;
+		await until(() => app.backend.alerts.some(s => s.includes("not enough space")), 3000, "the user to be told");
+		await sleep(300);
+
+		assert.equal(app.hub.tree.root.children.length, 1);
+		assert.equal(app.hub.tree.root.children[0].move, "d2d4", "the unsaved game must still be there");
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("a save that the renderer hasn't got round to yet still prevents quitting, if it then fails", async () => {
+
+	await with_app({config: {save_enabled: true}}, async (app) => {
+
+		app.backend.fail("fs_write_text", "There is not enough space on the disk. (os error 112)", a => a.path === "/games/saved.pgn");
+		let dialog = app.backend.hold("dialog_message");						// The alert stays up.
+		let engine = app.backend.engine();
+
+		app.hub.move("e2e4");
+
+		// When the user picks a file in the save dialog, main.js sends the renderer a "save" call. The
+		// renderer puts it in a queue, which it looks at every 10 ms. So if a close request arrives in
+		// between, nothing has asked for any file to be written yet. To be sure of landing in that
+		// gap, we send both just after the queue has been looked at.
+
+		await new Promise((resolve) => {
+			app.window.after_queue_was_examined = () => {
+				app.eval(`ipcRenderer.emit("call", {}, {fn: "save", args: ["/games/saved.pgn"]})`);
+				app.request_close();
+				resolve();
+			};
+			app.eval(`input_queue.push(() => setTimeout(window.after_queue_was_examined, 0))`);
+		});
+
+		await until(() => app.backend.calls_of("dialog_message").some(c => c.args.message.includes("not enough space")), 3000, "the user to be told");
+		await sleep(500);
+
+		assert.equal(app.backend.exited, false);
+		assert.equal(engine.received.includes("quit"), false, "the engine should still be running");
+
+		dialog.release();
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("when reloads of engines.json overlap, the one asked for last is the one that counts", async () => {
+
+	await with_app({}, async (app) => {
+
+		let engines_path = app.paths.user_data + "/engines.json";
+		let entry = (threads) => JSON.stringify({[app.paths.engine]: {args: [], options: {Threads: threads}, search_nodes: null, search_nodes_special: 10000, limit_by_time: false}});
+
+		// The first reload's read is slow, and returns what the file held when it was asked for.
+
+		let slow = app.backend.slow_read(engines_path, entry(1));
+
+		app.hub.reload_engineconfig();
+		await until(() => slow.started, 3000, "the first reload to begin");
+
+		app.backend.files.set(engines_path, entry(3));
+		await app.hub.reload_engineconfig();
+		await until(() => app.eval(`engineconfig[config.path].options.Threads`) === 3, 3000, "the second reload to take effect");
+
+		slow.finish();
+		await sleep(300);
+
+		assert.equal(app.eval(`engineconfig[config.path].options.Threads`), 3);
+
+		app.request_close();
+		await until(() => app.backend.exited, 5000, "exit");
+		assert.equal(JSON.parse(app.backend.files.get(engines_path))[app.paths.engine].options.Threads, 3);
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("a slow reload of engines.json doesn't undo an engine choice made meanwhile", async () => {
+
+	await with_app({}, async (app) => {
+
+		let engines_path = app.paths.user_data + "/engines.json";
+		let read_hold = app.backend.hold("fs_read", a => a.path === engines_path);
+		let spawn_hold = app.backend.hold("engine_spawn", a => a.path === app.paths.other_engine);
+
+		let reloading = app.hub.reload_engineconfig();
+		await until(() => read_hold.waiting.length > 0, 3000, "the reload to begin");
+
+		let switching = app.hub.switch_engine(app.paths.other_engine);		// Its launch is still under way...
+		await until(() => spawn_hold.waiting.length > 0, 3000, "the launch to begin");
+
+		read_hold.release();												// ...when the reload gets its file.
+		await sleep(100);
+		spawn_hold.release();
+
+		await Promise.all([reloading, switching]);
+		await until(() => app.hub.engine.ever_received_readyok, 3000, "an engine handshake");
+		await sleep(300);
+
+		assert.equal(app.hub.engine.filepath, app.paths.other_engine);
+		assert.equal(app.config.path, app.paths.other_engine);
+		assert.equal(app.backend.engine().path, app.paths.other_engine);
+		assert.equal(app.backend.engine().received.includes("quit"), false);
+		assert.deepEqual(app.backend.alerts, []);
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("if the engine exits unexpectedly during analysis, analysis halts and the user is told, once", async () => {
+
+	await with_app({}, async (app) => {
+
+		let engine = app.backend.engine();
+		app.hub.set_behaviour("analysis_free");
+		await until(() => engine.received.some(s => s.startsWith("go")), 3000, "analysis to begin");
+
+		engine.exit(1);
+
+		await until(() => app.backend.alerts.length > 0, 3000, "the user to be told");
+		await sleep(300);
+
+		assert.equal(app.config.behaviour, "halt");
+		assert.equal(app.backend.alerts.length, 1);
+		assert.match(app.backend.alerts[0], /quit unexpectedly/);
+		assert.equal(app.eval("hub.engine.search_running.node"), null);
+		assert.deepEqual(app.problems(), []);
+
+		// And it can be restarted...
+
+		app.menu_click("Engine", "Restart engine");
+		await until(() => app.backend.engine() !== engine && app.hub.engine.ever_received_readyok, 3000, "the engine to restart");
+		app.hub.set_behaviour("analysis_free");
+		await until(() => app.backend.engine().received.some(s => s.startsWith("go")), 3000, "analysis to begin again");
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("logging RAM usage works where the webview reports it, and doesn't stop later commands", async () => {
+
+	await with_app({}, async (app) => {
+
+		app.eval(`Object.defineProperty(performance, "memory", {value: {jsHeapSizeLimit: 4294705152, totalJSHeapSize: 35000000, usedJSHeapSize: 30000000}, configurable: true})`);
+
+		app.menu_click("Dev", "Log RAM state to console");
+		await sleep(100);
+		assert.deepEqual(app.problems(), []);
+
+		app.menu_click("File", "New game");									// Any command that goes through the same queue.
+		app.hub.move("e2e4");
+		await sleep(100);
+		app.menu_click("Tree", "Root");
+		await until(() => app.hub.tree.node === app.hub.tree.root, 3000, "a later menu command to be acted on");
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("when background changes overlap and finish out of order, the one shown keeps its image", async () => {
+
+	await with_app({}, async (app) => {
+
+		app.eval("images.release_delay = 0");
+		app.backend.files.set("/boards/a.png", "(png a)");
+		app.backend.files.set("/boards/b.png", "(png b)");
+
+		let hold = app.backend.hold("fs_read", a => a.path === "/boards/a.png");
+
+		let a = app.hub.change_background("/boards/a.png");
+		await until(() => hold.waiting.length > 0, 3000, "the first change to begin");
+		await app.hub.change_background("/boards/b.png");
+		hold.release();
+		await a;
+		await sleep(200);
+
+		let shown = app.window.document.getElementById("boardsquares").style["background-image"];
+		let url = shown.replace(/^url\("?/, "").replace(/"?\)$/, "");
+
+		assert.match(url, /^blob:/);
+		assert.equal(app.config.override_board, "/boards/b.png");
+		assert.equal((app.backend.revoked_urls || []).includes(url), false, "the image on screen must not have been released");
+		assert.equal((app.backend.revoked_urls || []).length, 1, "the image that was never used should have been released");
+		assert.deepEqual(app.problems(), []);
+	});
+});
+
+test("a piece set chosen while the startup set is still being checked isn't then replaced by the startup set", async () => {
+
+	let hold;
+
+	let options = {
+		config: {override_piece_directory: "/startup"},
+		wait_for_engine: false,
+		prepare: (backend) => {
+			add_piece_set(backend, "/startup");
+			add_piece_set(backend, "/chosen");
+			hold = backend.hold("fs_exists", a => a.path.startsWith("/startup"));
+		},
+	};
+
+	await with_app(options, async (app) => {
+
+		await until(() => hold.waiting.length > 0, 3000, "the startup check to begin");
+
+		await app.hub.change_piece_set("/chosen");
+		let chosen_src = app.eval("images.K.src");
+		assert.match(chosen_src, /^blob:/);
+
+		hold.release();
+		await until(() => app.eval("images.fully_loaded()"), 3000, "pieces to settle");
+		await sleep(300);
+
+		assert.equal(app.eval("images.K.src"), chosen_src, "the chosen set should still be in use");
+		assert.equal(app.config.override_piece_directory, "/chosen");
+		assert.deepEqual(app.problems(), []);
+	});
+});

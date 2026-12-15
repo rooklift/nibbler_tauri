@@ -76,6 +76,7 @@ class FakeBackend {
 		this.alerts = [];					// Messages of alert dialogs shown.
 		this.listeners = Object.create(null);
 		this.holds = [];
+		this.slow_reads = [];
 		this.failures = [];
 		this.menu = null;
 		this.title = null;
@@ -102,6 +103,15 @@ class FakeBackend {
 		};
 		this.holds.push(hold);
 		return hold;
+	}
+
+	// Make the next read of a file slow, and return the given contents (what the file held when the
+	// read began, say) whatever the file holds by the time finish() is called on the returned object.
+
+	slow_read(filepath, contents) {
+		let slow = {started: false, finish: null};
+		this.slow_reads.push({filepath, contents, slow});
+		return slow;
 	}
 
 	// Make calls of some command fail with the given message. Returns an object with a stop() method.
@@ -156,6 +166,17 @@ class FakeBackend {
 		// (images finishing loading, say) do happen in the meantime. So neither does a fake one.
 
 		await new Promise(resolve => setImmediate(resolve));
+
+		if (cmd === "fs_read") {
+			let i = this.slow_reads.findIndex(o => o.filepath === args.path);
+			if (i !== -1) {
+				let {contents, slow} = this.slow_reads.splice(i, 1)[0];
+				slow.started = true;
+				await new Promise(resolve => slow.finish = resolve);
+				record.done = true;
+				return new Uint8Array(Buffer.from(contents, "utf8")).buffer;
+			}
+		}
 
 		for (let hold of this.holds.slice()) {
 			if (hold.cmd === cmd && (!hold.filter || hold.filter(args))) {
